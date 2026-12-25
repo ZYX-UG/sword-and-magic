@@ -71,11 +71,12 @@ async function launch(name: string) {
         clearTimeout(bootTimer);
         recovery("未能连接到游戏世界。请检查网络后重新加载游戏，无需再次注册。");
       },
-      signedOut(reason) {
+      signedOut(reason, retryLogout) {
         ++revision;
         clearTimeout(bootTimer);
         switchMode("login");
         account(reason);
+        if (retryLogout) action("重试退出", retryLogout);
       },
     });
   } catch {

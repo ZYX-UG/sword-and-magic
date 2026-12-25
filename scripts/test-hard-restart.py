@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -81,6 +82,40 @@ def test(state, log):
             for key in ("equipped", "inventory", "gold", "bounty", "checkpoint"):
                 assert restored[key] == ack[key], key
         print("PASS SIGKILL after acknowledged equipment change: old session, UIDs, gold, quest and checkpoint.")
+        crash()
+        # Only this test-created, stopped local world's SQLite. The synthetic spell
+        # saves waiting for a random drop; all damage/cast/ack paths stay unmodified.
+        updated = 0
+        for path in state.rglob("*.sqlite"):
+            with sqlite3.connect(path) as local:
+                if not local.execute("SELECT 1 FROM sqlite_master WHERE name='players'").fetchone():
+                    continue
+                r = local.execute("SELECT data FROM players WHERE username=?", ("LocalCrash",)).fetchone()
+                if not r:
+                    continue
+                d = json.loads(r[0]); d["x"] = 5*32+16; d["y"] = 19*32+16
+                d["inventory"].append({"uid":"local-nova", "itemId":"frost_nova"}); d["equipped"]["spell"] = "local-nova"
+                local.execute("UPDATE players SET data=? WHERE username=?", (json.dumps(d), "LocalCrash")); updated += 1
+        assert updated == 1
+        boot()
+        with ws() as sock:
+            before = wait_for(sock, lambda m: m["t"]=="sync")
+            wait_for(sock, lambda m: m["t"]=="s" and any(u["name"]=="LocalCrash" and u["hp"]<u["maxHp"] for u in m["players"]))
+            sock.send(json.dumps({"t":"cast","aim":0,"aid":61}))
+            wait_for(sock, lambda m: m.get("kind")=="novaSpell" and m.get("aid")==61)
+            crash()
+        boot()
+        with ws() as sock:
+            recovered=wait_for(sock,lambda m:m["t"]=="sync")
+            assert 0<recovered["hp"]<before["stats"]["maxHp"] and recovered["mp"]<before["stats"]["maxMp"]
+            sock.send(json.dumps({"t":"cast","aim":0,"aid":62}))
+            until=time.monotonic()+0.5
+            while time.monotonic()<until:
+                try: m=json.loads(sock.recv(timeout=max(.01,until-time.monotonic())))
+                except TimeoutError: break
+                assert m.get("aid")!=62
+        print("PASS real SIGKILL immediately after authorized cast + injury: not falsely dead, no free full HP/MP or immediate cooldown reset.")
+
     finally:
         crash()
 

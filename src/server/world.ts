@@ -37,7 +37,16 @@ function makeBounty(index: number): BountyState {
   return { index: index % BOUNTY_CYCLE.length, type: def.type, need: def.need, have: 0, gold: def.gold };
 }
 
+interface CombatSave {
+  riskAt?: number;
+  hp: number; mp: number; dead: boolean; respawnAt: number;
+  nextAttack: number; nextSpell: number; nextDash: number; invulnUntil: number; nextPartyMark: number;
+}
+interface HeldSeat { name: string; hash: string; until: number }
+interface PartySave { id: string; leader: string; seats: HeldSeat[] }
+const REJOIN_MS = 30_000;
 interface PlayerData {
+  combat?: CombatSave;
   x: number;
   y: number;
   inventory: ItemInstance[];
@@ -57,6 +66,7 @@ interface PlayerData {
 }
 
 interface P extends PlayerData {
+  lastRisk?: number;
   name: string;
   hp: number;
   mp: number;
@@ -264,6 +274,14 @@ export class World extends DurableObject {
   private lastSnapshot = "";
   private snapshots = new SnapshotStream();
   private sockets = new WeakMap<WebSocket, SocketInfo>();
+  private live = new Map<string, SocketInfo>();
+  private holds = new Map<string, HeldSeat>();
+  private rosterJSON = "";
+  private lastRosterSave = 0;
+  // Only x/y/vitals, never stale inventory or gold, if the disconnect save
+  // itself fails. The next login still loads the latest economic row from SQL.
+  private unsavedBody = new Map<string, { x: number; y: number; combat?: CombatSave }>();
+  private baseline = new WeakMap<P, { hpFull: boolean; mpFull: boolean; open: boolean }>();
   private budgets = new WeakMap<P, MessageBudget>();
   private saved = new WeakMap<P, string>();
   private lastSaveSweep = 0;
@@ -317,9 +335,11 @@ export class World extends DurableObject {
       if (ws.readyState !== WebSocket.OPEN) continue;
       const a = this.authorized(ws);
       if (!a) continue;
+      this.live.set(a.username, a);
       const p = this.getPlayer(a.username);
       if (p && Number.isFinite(a.aim)) p.aim = this.normAngle(a.aim!);
     }
+    this.restoreRoster(Date.now());
     if (this.pendingKills.size) {
       const now = Date.now();
       this.retryKillCredits(now);
@@ -354,6 +374,7 @@ export class World extends DurableObject {
       sql.exec(`DELETE FROM sessions WHERE username=?`, username);
     });
     this.closeWhere(a => a.username === username);
+    this.releaseHeld(h => h.name === username);
     return true;
   }
 
@@ -380,6 +401,7 @@ export class World extends DurableObject {
   async deleteSession(tokenHash: string): Promise<void> {
     this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash);
     this.closeWhere(a => a.tokenHash === tokenHash);
+    this.releaseHeld(h => h.hash === tokenHash);
   }
 
   private authorized(ws: WebSocket, now = Date.now()): SocketInfo | undefined {
@@ -398,7 +420,7 @@ export class World extends DurableObject {
   private closeWhere(matches: (a: SocketInfo) => boolean) {
     for (const ws of this.ctx.getWebSockets()) {
       const a = this.authorized(ws);
-      if (a && matches(a)) { try { ws.close(4003, "session ended"); } catch {} }
+      if (a && matches(a)) { try { ws.close(4003, "session ended"); } catch {} this.onDisconnect(ws, true, true); }
     }
   }
 
@@ -424,19 +446,19 @@ export class World extends DurableObject {
       "SELECT username, expires_at FROM sessions WHERE token_hash=?", tokenHash).toArray();
     if (!row || row.expires_at <= Date.now()) return new Response("unauthorized", { status: 401 });
     const name = row.username;
+    const now = Date.now(); this.expireSeats(now);
     const delta = url.searchParams.get("snap") === "1";
     const info: SocketInfo = { ...(delta ? { snap:1 } : {}), username: name, expiresAt: row.expires_at, tokenHash, stream: crypto.randomUUID() };
 
-    // Consent belongs to the two live views, not just two account names. An
-    // account opened in another tab (including a legacy client) must re-consent.
-    const previous = this.players.get(name);
-    if (previous?.practiceWith) this.cancelDuel(previous, "切换连接");
-    for (const [target, inv] of this.duelInvites) {
-      if (inv.practice && (target === name || inv.from === name)) {
-        this.duelInvites.delete(target);
-        this.sendTo(target, { t:"practiceCancel", ref:inv.ref });
-        this.toast(target === name ? inv.from : target, "对方切换连接，友好切磋邀请已取消");
-      }
+    // Persist the new lease before replacing *either* live connection or its
+    // consent. An unavailable roster cannot grant party chat to the new stream.
+    const group = this.findParty(name);
+    if (group) {
+      const leader = this.players.has(group.leader) ? group.leader :
+        group.members.find(n => n === name || this.players.has(n)) ?? name;
+      const next = { ...group, leader };
+      if (!this.writeRoster(now, next, info)) return new Response("队伍状态未能保存，请稍后重连", {status:503});
+      group.leader = leader;
     }
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -448,6 +470,9 @@ export class World extends DurableObject {
         try { old.close(4001, "在其他页面登录"); } catch { /* ignore */ }
       }
     }
+    const prior = this.players.get(name);
+    if (prior) this.cancelConsent(prior, "切换连接");
+    this.live.set(name, info);
     this.ctx.acceptWebSocket(server, url.searchParams.get("practice") === "1" ? ["practice-v1"] : []);
     server.serializeAttachment(info); this.sockets.set(server, info);
 
@@ -461,7 +486,11 @@ export class World extends DurableObject {
       try { server.close(1011, "no player"); } catch { /* ignore */ }
       return new Response(null, { status: 101, webSocket: client });
     }
-    p.keys = neutral(); p.inputUntil = 0; p.moveQ = p.moveAt = undefined;
+    this.stopIntent(p);
+    this.holds.delete(name);
+    p.partyId = group?.id ?? null;
+    if (p.dead && p.respawnAt <= now) this.respawnPlayer(p, now); // legitimate timed respawn at checkpoint
+    if (group) this.broadcastParty(group);
     const flags = this.flags;
     this.sendRaw(server, {
       t: "welcome", practiceDuels: true, combatTiming: 1, heartbeat: true, economyStream: info.stream, you: name, now: Date.now(), flags, opened: p.opened,
@@ -470,6 +499,7 @@ export class World extends DurableObject {
       bossClears: p.bossClears, waygates: p.waygates,
     });
     this.sendRaw(server, this.syncPayload(p));
+    if (prior || group) this.sendRaw(server, { t: "trade", trade: null });
     this.sendRaw(server, { t: "marketList", listings: this.marketList(), sales: this.marketSales() });
     this.sendRaw(server, { t: "arenaList", board: this.arenaLeaderboard() });
     this.snapshots.initial(server, this.snapshotPayload(Date.now()), delta);
@@ -501,12 +531,12 @@ export class World extends DurableObject {
   }
 
   // Only park a fully reconstructible, settled village. A stationary player in
-  // PvE/PvP is still a live target. Never hibernate transient party/trade/combat.
+  // PvE/PvP is still a live target. Party seats are durable; active trades/combat are not.
   private canPark(now: number) {
-    if (this.pendingKills.size || this.projectiles.length || this.telegraphs.length || this.parties.size || this.trades.size ||
+    if (this.pendingKills.size || this.projectiles.length || this.telegraphs.length || this.trades.size ||
         this.partyInvites.size || this.tradeReqs.size || this.duelInvites.size) return false;
     for (const p of this.players.values()) {
-      if (!inVillage(p.x, p.y) || mask(p.keys) || p.dead || p.duelWith || p.partyId || p.tradeId ||
+      if (!inVillage(p.x, p.y) || mask(p.keys) || p.dead || p.duelWith || p.tradeId ||
           p.hp !== p.stats.maxHp || p.mp !== p.stats.maxMp ||
           Math.max(p.invulnUntil, p.nextSpell, p.nextAttack, p.nextDash, p.dashUntil) > now) return false;
     }
@@ -517,6 +547,7 @@ export class World extends DurableObject {
   }
 
   private park(now: number) {
+    this.writeRoster(now);
     for (const p of this.players.values()) if (!this.savePlayer(p)) return;
     for (const ws of this.ctx.getWebSockets()) {
       if (ws.readyState !== WebSocket.OPEN) continue;
@@ -539,22 +570,26 @@ export class World extends DurableObject {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    this.expireSeats(now);
     if (!this.players.size) {
       if (this.pendingKills.size) this.retryKillCredits(now);
-      if (this.pendingKills.size) await this.ctx.storage.setAlarm(now + WATCHDOG_MS);
+      let next = this.firstSeatDue();
+      for (const job of this.pendingKills.values()) next = Math.min(next, job.retryAt);
+      if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
       return; // no permanent alarm in an empty healthy world
     }
     this.maintenance(now, true);
     if (this.timer !== null || !this.canPark(now)) {
       // Also replaces a stale callback after a delayed/interrupted runtime event.
       this.startTimer(now);
-      await this.ctx.storage.setAlarm(now + WATCHDOG_MS);
+      await this.ctx.storage.setAlarm(Math.min(now + WATCHDOG_MS, this.firstSeatDue()));
     } else {
       // Hibernation keeps sockets connected. Only durable work still due is a
       // market expiry; session validity is always checked on use, never by timer.
       const [{ due }] = this.ctx.storage.sql.exec<{ due: number | null }>(
         "SELECT MIN(expires_at) AS due FROM market").toArray();
-      if (due !== null) await this.ctx.storage.setAlarm(due <= now ? now + WATCHDOG_MS : due);
+      const next = Math.min(this.firstSeatDue(), due === null ? Infinity : due <= now ? now + WATCHDOG_MS : due);
+      if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
     }
   }
 
@@ -563,7 +598,7 @@ export class World extends DurableObject {
       if (ws.readyState !== WebSocket.OPEN || typeof message !== "string" || message.length > 16384) return;
       const att = this.authorized(ws);
       const name = att?.username;
-      if (!name) return;
+      if (!name || this.live.get(name)?.stream !== att?.stream) return;
       const p = this.getPlayer(name);
       if (!p) return;
       let msg: any;
@@ -615,7 +650,7 @@ export class World extends DurableObject {
 
   async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
     try { ws.close(code === 1005 ? 1000 : code, reason); } catch { /* already closed */ }
-    try { this.onDisconnect(ws); } catch (e) { console.error("ws close error", errMsg(e)); }
+    try { this.onDisconnect(ws, code === 4003 || code === 4004); } catch (e) { console.error("ws close error", errMsg(e)); }
   }
 
   async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
@@ -623,36 +658,145 @@ export class World extends DurableObject {
     try { this.onDisconnect(ws); } catch (e) { console.error("ws error handler", errMsg(e)); }
   }
 
-  private onDisconnect(ws: WebSocket) {
-    const att = ws.deserializeAttachment?.() as { username?: string } | null;
-    const name = att?.username;
-    if (!name) return;
-    const stillOpen = this.ctx.getWebSockets().some((w) => {
-      if (w === ws || w.readyState !== WebSocket.OPEN) return false;
-      const a = w.deserializeAttachment?.() as { username?: string } | null;
-      return a?.username === name;
-    });
-    if (stillOpen) return;
-    const p = this.players.get(name);
-    if (p) {
-      if (p.tradeId) {
-        const tr = this.trades.get(p.tradeId);
-        if (tr) this.cancelTrade(tr, `${name} 已离线，交易取消`);
-      }
-      if (p.duelWith) this.cancelDuel(p, "离线");
-      if (p.partyId) this.removeFromParty(p);
-      this.savePlayer(p);
-      this.players.delete(name);
-      if (!this.players.size) { this.stopTimer(); this.lastSnapshot = ""; }
-      else this.broadcastSnapshot(Date.now());
-    }
-    for (const [target, inv] of [...this.partyInvites]) if (target === name || inv.from === name) this.partyInvites.delete(target);
-    for (const [target, inv] of [...this.tradeReqs]) if (target === name || inv.from === name) this.tradeReqs.delete(target);
-    for (const [target, inv] of this.duelInvites) if (target === name || inv.from === name) {
+  private stopIntent(p: P) {
+    p.keys = neutral(); p.inputUntil = 0; p.moveQ = p.moveAt = undefined; p.dashUntil = 0;
+  }
+
+  private cancelConsent(p: P, reason: string) {
+    if (p.tradeId) { const t = this.trades.get(p.tradeId); if (t) this.cancelTrade(t, `${p.name} ${reason}，交易取消`); }
+    if (p.duelWith) this.cancelDuel(p, reason);
+    for (const [target, inv] of this.duelInvites) if (target === p.name || inv.from === p.name) {
       this.duelInvites.delete(target);
-      if (inv.practice && target !== name) this.sendTo(target, {t:"practiceCancel",ref:inv.ref});
+      if (inv.practice) {
+        this.sendTo(target, {t:"practiceCancel",ref:inv.ref});
+        this.toast(target === p.name ? inv.from : target, `对方${reason}，友好切磋邀请已取消`);
+      }
     }
+    for (const invites of [this.partyInvites, this.tradeReqs])
+      for (const [target, inv] of invites) if (target === p.name || inv.from === p.name) invites.delete(target);
+    this.projectiles = this.projectiles.filter(pr => pr.enemy || pr.owner !== p.name);
+  }
+
+  private onDisconnect(ws: WebSocket, release = false, revoked = false) {
+    const a = ws.deserializeAttachment() as SocketInfo | null;
+    if (!a || this.live.get(a.username)?.stream !== a.stream) return; // late close of replaced socket
+    const now = Date.now(), name = a.username, p = this.players.get(name);
+    this.live.delete(name);
+    if (!p) return;
+    this.stopIntent(p); this.cancelConsent(p, "离线");
+    p.lastRisk = 0; // an observed close persists exact deadlines, not conservative crash guards
+    const party = p.partyId ? this.parties.get(p.partyId) : undefined;
+    if (!this.savePlayer(p)) this.unsavedBody.set(name, { x: p.x, y: p.y, combat: this.combatSave(p, now) });
+    this.players.delete(name); // not targetable, not online, never counted for a new reward/bonus
+    if (!this.players.size) { this.stopTimer(); this.lastSnapshot = ""; } // even if the seat write fails
+    if (party) {
+      const lease = {name, hash:a.tokenHash, until:Math.min(now + REJOIN_MS, a.expiresAt)};
+      if (!release && lease.until > now) this.holds.set(name, lease);
+      const next = this.afterDeparture(party, name, this.holds.has(name));
+      if (this.writeRoster(now, next) || revoked || a.expiresAt <= now) {
+        this.publishGroup(next);
+      } else {
+        // The transport is gone; never promise an uncommitted extension (or
+        // removal). Fall back to the last committed lease until logout or expiry.
+        const last = this.rosterJSON && (JSON.parse(this.rosterJSON) as PartySave[])
+          .find(g => g.id === party.id)?.seats.find(h => h.name === name && h.hash === a.tokenHash);
+        if (last && last.until > now) this.holds.set(name, {...last, until: Math.min(last.until,lease.until)});
+        else this.holds.delete(name);
+        this.publishGroup(this.afterDeparture(party, name, this.holds.has(name)));
+      }
+      this.armSeats();
+    }
+    if (this.players.size) this.broadcastSnapshot(now);
     this.broadcastOnline();
+  }
+
+  private findParty(name: string) { return [...this.parties.values()].find(g => g.members.includes(name)); }
+  private chooseLeader(g: Party) {
+    if (!g.members.includes(g.leader) || !this.players.has(g.leader)) g.leader = g.members.find(n => this.players.has(n)) ?? (g.members.includes(g.leader) ? g.leader : g.members[0]);
+  }
+  // Stage a new immutable roster. No audience, player reference or client is
+  // changed until the authoritative SQL write succeeds.
+  private afterDeparture(group: Party, name: string, hold = false): Party {
+    const next = {...group, members: hold ? [...group.members] : group.members.filter(n => n !== name)};
+    if (next.members.length) this.chooseLeader(next);
+    return next;
+  }
+  private publishGroup(next: Party) {
+    if (!next.members.length) { this.parties.delete(next.id); return; }
+    this.parties.set(next.id, next); this.broadcastParty(next);
+  }
+  private releaseHeld(matches: (h: HeldSeat) => boolean) {
+    // Actual expiry and session revocation are independently durable evidence.
+    // remove even when meta cleanup fails; restoreRoster validates both.
+    for (const [name, h] of this.holds) if (matches(h)) {
+      this.holds.delete(name);
+      const g = this.findParty(name);
+      if (g) {
+        const next = this.afterDeparture(g, name);
+        this.writeRoster(Date.now(), next); this.publishGroup(next);
+      }
+    }
+  }
+  private expireSeats(now: number) { if (this.holds.size) this.releaseHeld(h => now >= h.until); }
+  private firstSeatDue() { let t = Infinity; for (const h of this.holds.values()) t = Math.min(t, h.until); return t; }
+  private armSeats() {
+    const t = this.firstSeatDue();
+    if (Number.isFinite(t)) this.ctx.waitUntil(this.scheduleSeat(t).catch(e => console.error("rejoin deadline", errMsg(e))));
+  }
+  private async scheduleSeat(t: number) {
+    const prior = await this.ctx.storage.getAlarm();
+    if (prior === null || prior > t) await this.ctx.storage.setAlarm(t);
+  }
+
+  private lastRosterWarn = 0;
+  private writeRoster(now: number, next?: Party, joining?: SocketInfo): boolean {
+    try { this.storeRoster(now, next, joining); return true; }
+    catch {
+      this.lastRosterSave = now; // background retry only at an ordinary watchdog, not at 20 Hz
+      if (now - this.lastRosterWarn > WATCHDOG_MS) { this.lastRosterWarn = now; console.warn("party roster write unavailable"); }
+      return false;
+    }
+  }
+  private storeRoster(now: number, next?: Party, joining?: SocketInfo) {
+    const groups: PartySave[] = [];
+    const parties = next ? new Map(this.parties).set(next.id, next) : this.parties;
+    for (const g of parties.values()) {
+      const seats = g.members.flatMap(name => {
+        const replacement = joining?.username === name ? joining : undefined;
+        const h = this.holds.get(name); if (h && !replacement) return [h];
+        const a = replacement ?? this.live.get(name);
+        return a ? [{ name, hash: a.tokenHash, until: Math.min(a.expiresAt, now + REJOIN_MS) }] : [];
+      });
+      if (seats.length) groups.push({ id: g.id, leader: g.leader, seats });
+    }
+    const encoded = groups.length ? JSON.stringify(groups) : "";
+    if (encoded !== this.rosterJSON) {
+      if (encoded) this.ctx.storage.sql.exec("INSERT INTO meta(key,value) VALUES ('partyRejoin',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", encoded);
+      else this.ctx.storage.sql.exec("DELETE FROM meta WHERE key='partyRejoin'");
+      this.rosterJSON = encoded;
+    }
+    this.lastRosterSave = now;
+  }
+
+  private restoreRoster(now: number) {
+    const [r] = this.ctx.storage.sql.exec<{value:string}>("SELECT value FROM meta WHERE key='partyRejoin'").toArray();
+    if (!r) return;
+    this.rosterJSON = r.value;
+    for (const g of JSON.parse(r.value) as PartySave[]) {
+      const party: Party = { id: g.id, leader: g.leader, members: [] };
+      for (const h of g.seats) {
+        const p = this.players.get(h.name), current = this.live.get(h.name);
+        if ((!p && h.until <= now) || (current && current.tokenHash !== h.hash)) continue;
+        // Cold reconstruction only: revoked/expired cookies may never transfer
+        // the stale roster to a fresh login, even if meta cleanup failed.
+        if (!this.ctx.storage.sql.exec("SELECT 1 FROM sessions WHERE token_hash=? AND username=? AND expires_at>?",h.hash,h.name,now).toArray().length) continue;
+        if (p) p.partyId = g.id; // surviving, authorized hibernating transport
+        else this.holds.set(h.name, h);
+        party.members.push(h.name);
+      }
+      if (party.members.length) { this.chooseLeader(party); this.parties.set(party.id, party); }
+    }
+    this.writeRoster(now); this.armSeats();
   }
 
   // ---------- low-level messaging ----------
@@ -708,6 +852,7 @@ export class World extends DurableObject {
       return null;
     }
     this.normalizeData(data);
+    const fallback = this.unsavedBody.get(name); if (fallback) Object.assign(data, fallback);
     const stats = deriveStats(data.inventory, data.equipped);
     if (!Number.isFinite(data.x) || !Number.isFinite(data.y) || !canStand(data.x, data.y, 9, this.flags)) {
       data.x = SPAWN_POS.x;
@@ -720,7 +865,25 @@ export class World extends DurableObject {
       keys: { up: false, down: false, left: false, right: false },
       inputUntil: 0, duelWith: null, tradeId: null, partyId: null,
     };
-    this.saved.set(p, String(rows[0].data));
+    const c = data.combat;
+    if (c) {
+      const bound = (v: number, max: number) => Number.isFinite(v) ? Math.max(0, Math.min(v, max)) : max;
+      p.dead = !!c.dead; p.hp = p.dead ? 0 : Math.max(0.01, bound(c.hp, stats.maxHp)); p.mp = bound(c.mp, stats.maxMp);
+      const deadline = (v: number) => Number.isFinite(v) && v > 0 ? v : 0;
+      p.respawnAt = deadline(c.respawnAt); p.nextAttack = deadline(c.nextAttack); p.nextSpell = deadline(c.nextSpell);
+      p.nextDash = deadline(c.nextDash); p.invulnUntil = deadline(c.invulnUntil); p.nextPartyMark = deadline(c.nextPartyMark);
+      const now = Date.now();
+      if (!p.dead && c.riskAt && now - c.riskAt <= SAVE_MS * 2) {
+        // An unobserved process loss (no orderly close) can interrupt a sweep.
+        // Resist a free recast: at most one normal cooldown, never new invulnerability.
+        const spell = this.equippedDef(p, "spell")?.spell;
+        p.nextAttack = Math.max(p.nextAttack, now + p.stats.cd * 1000);
+        p.nextSpell = Math.max(p.nextSpell, spell ? now + spell.cd * 1000 : 0);
+        p.nextDash = Math.max(p.nextDash, now + 1000);
+      }
+    }
+    this.saved.set(p, String(rows[0].data)); this.noteBaseline(p);
+    if (fallback && this.savePlayer(p)) this.unsavedBody.delete(name);
     return p;
   }
 
@@ -763,13 +926,29 @@ export class World extends DurableObject {
     return p;
   }
 
+  private combatSave(p: P, now: number): CombatSave | undefined {
+    const due = (v?: number) => v && v > now ? v : 0;
+    const riskAt = p.lastRisk && now - p.lastRisk <= SAVE_MS ? p.lastRisk : undefined;
+    if (!riskAt && !p.dead && p.hp >= p.stats.maxHp && p.mp >= p.stats.maxMp &&
+        ![p.nextAttack, p.nextSpell, p.nextDash, p.invulnUntil, p.nextPartyMark].some(v => due(v))) return;
+    return { riskAt, hp: p.hp, mp: p.mp, dead: p.dead, respawnAt: p.dead ? p.respawnAt : 0,
+      invulnUntil: due(p.invulnUntil), nextAttack: due(p.nextAttack), nextSpell: due(p.nextSpell),
+      nextDash: due(p.nextDash), nextPartyMark: due(p.nextPartyMark) };
+  }
+  private noteBaseline(p: P) { this.baseline.set(p, { hpFull: p.hp >= p.stats.maxHp, mpFull: p.mp >= p.stats.maxMp, open: !!p.lastRisk && Date.now() - p.lastRisk <= SAVE_MS }); }
+  private combatEdge(p: P, now: number) {
+    p.lastRisk = now;
+    const b = this.baseline.get(p);
+    if (!b?.open || b.hpFull && p.hp < p.stats.maxHp || b.mpFull && p.mp < p.stats.maxMp) this.savePlayer(p);
+  }
+
   private playerJSON(p: P) {
     return JSON.stringify({
         x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
         inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
         opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
         bossClears: p.bossClears, waygates: p.waygates, bounty: p.bounty,
-        firstFireball: !!p.firstFireball, economyMark: p.economyMark,
+        firstFireball: !!p.firstFireball, economyMark: p.economyMark, combat: this.combatSave(p, Date.now()),
         arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
     } satisfies PlayerData);
   }
@@ -786,6 +965,7 @@ export class World extends DurableObject {
         this.writePlayer(p.name, data);
         this.saved.set(p, data);
       }
+      this.noteBaseline(p); this.unsavedBody.delete(p.name);
       return true;
     } catch (e) {
       console.error("savePlayer failed", errMsg(e));
@@ -831,7 +1011,7 @@ export class World extends DurableObject {
       return false;
     }
     for (const [p, copy] of online) {
-      Object.assign(p, copy); this.saved.set(p, encoded.get(p)!);
+      Object.assign(p, copy); this.saved.set(p, encoded.get(p)!); this.noteBaseline(p); this.unsavedBody.delete(p.name);
     }
     return true;
   }
@@ -902,6 +1082,8 @@ export class World extends DurableObject {
   }
 
   private maintenance(now: number, alarmDue = false) {
+    this.expireSeats(now);
+    if (alarmDue && this.parties.size && now - this.lastRosterSave >= WATCHDOG_MS - 1000) this.writeRoster(now);
     if (this.pendingKills.size) this.retryKillCredits(now);
     if (now - this.lastSaveSweep >= SAVE_MS) {
       this.lastSaveSweep = now;
@@ -1448,6 +1630,7 @@ export class World extends DurableObject {
       t: "fx", kind: "hit", target: target.name, x: target.x, y: target.y - 14,
       dmg: final, crit: !!opts.crit, pvp: opts.pvp, by: attacker?.name ?? null,
     });
+    if (target.hp > 0) this.combatEdge(target, now);
     if (target.hp <= 0) this.killPlayer(target, attacker?.name, opts.pvp);
     else if (opts.pvp && attacker && target.duelWith !== attacker.name) {
       // 竞技场切磋结束战斗后，脱战回血较慢，这里不做额外处理
@@ -1847,6 +2030,7 @@ export class World extends DurableObject {
     const st = p.stats;
     const range = st.range, arc = st.arc, dmg = st.dmg;
     p.nextAttack = now + st.cd * 1000;
+    this.combatEdge(p, now);
     this.broadcast({ t: "fx", kind: "swing", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, aim: p.aim, weapon: w?.id ?? "fist", range });
     // 巨剑击碎巨岩
     if (st.breaksCrack && !this.flags.boulder) {
@@ -1961,6 +2145,7 @@ export class World extends DurableObject {
       }
       this.broadcast({ t: "fx", kind: "novaSpell", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, radius });
     }
+    if (p.nextSpell > now) this.combatEdge(p, now);
   }
 
   private tryDash(p: P, now: number) {
@@ -1973,6 +2158,7 @@ export class World extends DurableObject {
     p.dashUntil = now + 170;
     p.invulnUntil = Math.max(p.invulnUntil, now + 240);
     p.nextDash = now + 1000;
+    this.combatEdge(p, now);
     this.broadcast({ t: "fx", kind: "dash", user: p.name, x: p.x, y: p.y, aim: Math.atan2(p.dashY, p.dashX) });
   }
 
@@ -2170,7 +2356,7 @@ export class World extends DurableObject {
       id: party.id, leader: party.leader, maxMembers: MAX_PARTY, markers: true,
       members: party.members.map((name) => {
         const p = this.players.get(name);
-        return { name, hp: p ? Math.round(p.hp) : 0, maxHp: p ? p.stats.maxHp : 0, online: !!p, dead: p?.dead ?? true };
+        return { name, hp: p ? Math.round(p.hp) : 0, maxHp: p ? p.stats.maxHp : 0, online: !!p, dead: p?.dead ?? false, rejoinUntil: this.holds.get(name)?.until };
       }),
     };
   }
@@ -2184,17 +2370,17 @@ export class World extends DurableObject {
 
   private removeFromParty(p: P) {
     const party = p.partyId ? this.parties.get(p.partyId) : null;
-    p.partyId = null;
+    if (party) {
+      const next = this.afterDeparture(party, p.name);
+      if (!this.writeRoster(Date.now(), next)) { this.toast(p.name, "未能保存退队，仍在原队，请稍后重试"); return; }
+      p.partyId = null; this.publishGroup(next);
+    }
     this.sendTo(p.name, { t: "party", party: null });
-    if (!party) return;
-    party.members = party.members.filter((m) => m !== p.name);
-    if (party.members.length === 0) { this.parties.delete(party.id); return; }
-    if (party.leader === p.name) party.leader = party.members[0];
-    this.broadcastParty(party);
   }
 
   private handleParty(p: P, msg: any, now: number) {
     const action = String(msg.action || "");
+    this.expireSeats(now);
     if (action === "mark") {
       const group = p.partyId ? this.parties.get(p.partyId) : null;
       if (!group || msg.partyId !== group.id || !group.members.includes(p.name) ||
@@ -2235,16 +2421,15 @@ export class World extends DurableObject {
       if ((inv.partyId && party?.id !== inv.partyId) || (party && party.leader !== inviter.name)) {
         this.toast(p.name, "邀请者的队伍已变化，请重新邀请"); return;
       }
-      if (!party) {
-        party = { id: `p${this.seq++}`, leader: inviter.name, members: [inviter.name] };
-        this.parties.set(party.id, party);
-        inviter.partyId = party.id;
+      if (party && party.members.length >= MAX_PARTY) { this.toast(p.name, "队伍已满"); this.toast(inviter.name, `${p.name} 未能加入，队伍已满`); return; }
+      const next = party ? {...party,members:[...party.members,p.name]} :
+        {id:crypto.randomUUID(),leader:inviter.name,members:[inviter.name,p.name]};
+      if (!this.writeRoster(now,next)) {
+        this.partyInvites.set(p.name,inv);
+        this.toast(p.name, "未能保存入队，尚未加入，请稍后重试"); return;
       }
-      if (party.members.length >= MAX_PARTY) { this.toast(p.name, "队伍已满"); this.toast(inviter.name, `${p.name} 未能加入，队伍已满`); return; }
-      party.members.push(p.name);
-      p.partyId = party.id;
-      this.broadcastParty(party);
-      for (const m of party.members) this.toast(m, `${p.name} 加入了队伍`);
+      inviter.partyId = p.partyId = next.id; this.publishGroup(next);
+      for (const m of next.members) this.toast(m, `${p.name} 加入了队伍`);
       return;
     }
     if (action === "decline") {

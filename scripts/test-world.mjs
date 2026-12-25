@@ -122,6 +122,9 @@ try {
   a.events.length = 0;
   send(a, { t: "equip", slot: "trinket", uid: null });
   await until(a, m => m.t === "sync" && !m.equipped.trinket);
+  const [member1,member2] = peers.slice(3);
+  send(member1,{t:"party",action:"invite",target:member2.user});await until(member2,m=>m.t==="partyInvite");
+  send(member2,{t:"party",action:"accept"});const parkedParty=(await until(member1,m=>m.party?.members?.length===2)).party;
   await sleep(11_000); // the settled village must not stream unchanged snapshots
   for (const p of peers) p.events.length = 0;
   send(b, { t: "ping" }); await until(b, m => m.t === "pong");
@@ -133,6 +136,10 @@ try {
   for (const p of peers) await until(p, m => m.t === "chat" && m.text === "after-eviction");
   const restored = await until(a, m => m.t === "s");
   check(restored.players.length === 5 && Math.abs(pos(a).x - x) < 1, "one waking sender restores all five peers and last position");
+  send(member2,{t:"chat",partyId:parkedParty.id,text:"/p after-party-hibernate"});
+  await until(member1,m=>m.channel==="party"&&m.text==="after-party-hibernate");
+  check(!a.events.some(m=>m.text==="after-party-hibernate"),"village party really hibernates and restores its original private audience");
+  send(member2,{t:"party",action:"leave"});send(member1,{t:"party",action:"leave"});
   a.events.length = 0;
   send(a, { t: "input", aim: 0, keys: { right: true } }); await sleep(300);
   send(a, { t: "input", aim: 0, keys: {} }); await sleep(200);
