@@ -37,6 +37,7 @@ let currentModal: string | null = null;
 let snapshot: any = null;
 let inventory: ItemInstance[] = [];
 let equipped: Record<string, string | undefined> = {};
+let bagSelectedUid: string | null = null;
 let gold = 0;
 let hp = 0;
 let mp = 0;
@@ -788,7 +789,10 @@ function openModal(kind: string) {
   const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明" };
   $("modalTitle").textContent = titles[kind] || "";
   refreshEnabled();
-  if (kind === "inventory") renderInventory();
+  if (kind === "inventory") {
+    if (!bagSelectedUid || !inventory.some((i) => i.uid === bagSelectedUid)) bagSelectedUid = inventory[0]?.uid ?? null;
+    renderInventory();
+  }
   else if (kind === "social") { renderSocial(); send({ t: "social", action: "list" }); }
   else if (kind === "trade") renderTrade();
   else if (kind === "market") { renderMarket(); send({ t: "market", action: "list" }); }
@@ -799,6 +803,7 @@ function openModal(kind: string) {
 
 function closeModal() {
   currentModal = null;
+  bagSelectedUid = null;
   $("modal").classList.add("hidden");
   $("modalBody").innerHTML = "";
   refreshEnabled();
@@ -829,8 +834,9 @@ function renderTravel() {
 function renderInventory() {
   if (currentModal !== "inventory") return;
   const body = $("modalBody");
-  // Keep the bag where the player was scrolled; sync-driven re-renders (enhance/equip) must not jump to the top.
-  const bagScroll = body.querySelector<HTMLElement>(".bag-list")?.scrollTop ?? 0;
+  if (bagSelectedUid && !inventory.some((i) => i.uid === bagSelectedUid)) bagSelectedUid = null;
+  if (!bagSelectedUid) bagSelectedUid = inventory[0]?.uid ?? null;
+  const selected = inventory.find((i) => i.uid === bagSelectedUid) ?? null;
   body.innerHTML = "";
   const st = stats || deriveStats(inventory, equipped);
   const wrap = el("div", "inv-grid");
@@ -893,45 +899,63 @@ function renderInventory() {
   // 右列：背包
   const right = el("section", "inv-col");
   right.appendChild(el("h3", "", `背包（${inventory.length} 件）`));
-  const bag = el("div", "bag-list");
-  if (!inventory.length) bag.appendChild(el("p", "muted", "背包空空如也。"));
+  right.appendChild(el("p", "muted bag-tip", "点击格子选择物品"));
+  const grid = el("div", "bag-grid");
   for (const inst of inventory) {
     const def = ITEMS[inst.itemId];
     if (!def) continue;
     const isEquipped = equipped[def.slot] === inst.uid;
-    const row = el("div", `bag-item${isEquipped ? " equipped" : ""}`);
-    row.appendChild(iconFor(def.id, 34));
-    const info = el("div", "item-info");
-    const nm = el("div", "item-name");
-    nm.append(el("span", "", instName(inst)));
-    const qs = qualitySpan(inst.q);
+    const isSelected = selected?.uid === inst.uid;
+    const slotBtn = el("button", `bag-slot q-${inst.q || 0}${isEquipped ? " equipped" : ""}${isSelected ? " selected" : ""}`) as HTMLButtonElement;
+    slotBtn.type = "button";
+    slotBtn.title = `${instName(inst)} · ${SLOT_NAMES[def.slot]} · ${def.desc}`;
+    slotBtn.setAttribute("aria-label", `${instName(inst)}，${SLOT_NAMES[def.slot]}${inst.q ? `，${QUALITY_NAMES[inst.q] ?? ""}` : ""}${isEquipped ? "，已装备" : ""}`);
+    slotBtn.setAttribute("aria-pressed", String(isSelected));
+    slotBtn.appendChild(iconFor(def.id, 36));
+    if (isEquipped) slotBtn.appendChild(el("span", "slot-equipped", "装"));
+    if (inst.q) slotBtn.appendChild(el("span", `slot-q q-${inst.q}`, ""));
+    if ((inst.plus || 0) > 0) slotBtn.appendChild(el("span", "slot-plus", `+${inst.plus}`));
+    slotBtn.onclick = () => { if (bagSelectedUid === inst.uid) return; bagSelectedUid = inst.uid; renderInventory(); };
+    grid.appendChild(slotBtn);
+  }
+  right.appendChild(grid);
+  const detail = el("div", "bag-detail");
+  if (selected && ITEMS[selected.itemId]) {
+    const sdef = ITEMS[selected.itemId];
+    const isSelEquipped = equipped[sdef.slot] === selected.uid;
+    const head = el("div", "bag-detail-head");
+    head.appendChild(iconFor(sdef.id, 32));
+    const nm = el("div", "item-name", instName(selected));
+    const qs = qualitySpan(selected.q);
     if (qs) nm.appendChild(qs);
-    nm.appendChild(el("span", `slot-tag slot-${def.slot}`, SLOT_NAMES[def.slot]));
-    info.appendChild(nm);
-    info.appendChild(el("div", "item-desc", def.desc));
-    if (inst.affixes?.length) info.appendChild(el("div", "affix-line", inst.affixes.map(affixText).join(" · ")));
-    if (def.slot !== "spell") {
-      const plus = inst.plus || 0;
+    nm.appendChild(el("span", `slot-tag slot-${sdef.slot}`, SLOT_NAMES[sdef.slot]));
+    head.appendChild(nm);
+    detail.appendChild(head);
+    detail.appendChild(el("div", "item-desc", sdef.desc));
+    if (selected.affixes?.length) detail.appendChild(el("div", "affix-line", selected.affixes.map(affixText).join(" · ")));
+    const actions = el("div", "bag-detail-actions");
+    if (sdef.slot !== "spell") {
+      const plus = selected.plus || 0;
       const er = el("div", "enhance-row");
-      const cost = enhanceCost(inst);
+      const cost = enhanceCost(selected);
       er.appendChild(el("span", "muted small-text", plus >= MAX_PLUS ? `已强化至 +${MAX_PLUS}` : `强化 +${plus + 1}：${cost} 金币`));
       const eb = el("button", "btn small", "强化") as HTMLButtonElement;
       eb.disabled = plus >= MAX_PLUS || gold < cost;
       eb.title = plus >= MAX_PLUS ? "已达最大强化等级" : `花费 ${cost} 金币提升一阶强化`;
-      eb.onclick = () => send({ t: "enhance", uid: inst.uid });
+      eb.onclick = () => send({ t: "enhance", uid: selected.uid });
       er.appendChild(eb);
-      info.appendChild(er);
+      actions.appendChild(er);
     }
-    row.appendChild(info);
-    const btn = el("button", "btn small", isEquipped ? "卸下" : "装备");
-    btn.onclick = () => isEquipped ? send({ t: "equip", uid: null, slot: def.slot }) : send({ t: "equip", uid: inst.uid, slot: def.slot });
-    row.appendChild(btn);
-    bag.appendChild(row);
+    const btn = el("button", "btn small", isSelEquipped ? "卸下" : "装备");
+    btn.onclick = () => isSelEquipped ? send({ t: "equip", uid: null, slot: sdef.slot }) : send({ t: "equip", uid: selected.uid, slot: sdef.slot });
+    actions.appendChild(btn);
+    detail.appendChild(actions);
+  } else {
+    detail.appendChild(el("p", "muted", "背包空空如也。"));
   }
-  right.appendChild(bag);
+  right.appendChild(detail);
   wrap.appendChild(right);
   body.appendChild(wrap);
-  body.querySelector<HTMLElement>(".bag-list")!.scrollTop = bagScroll;
 }
 
 function renderSocial() {
