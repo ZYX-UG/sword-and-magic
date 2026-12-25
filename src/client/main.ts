@@ -119,6 +119,7 @@ let resetThumbs = () => {};
 function setFieldPanel(panel: FieldPanel) {
   fieldPanel = touchLayout.matches ? panel : null;
   $("hud").dataset.panel = fieldPanel || "";
+  if (fieldPanel === "menu") drawMinimap();
   $("menuToggle").setAttribute("aria-expanded", String(fieldPanel === "menu"));
   $("chatToggle").setAttribute("aria-expanded", String(fieldPanel === "chat"));
   if (fieldPanel !== "chat" && document.activeElement === $("chatInput")) $("chatInput").blur();
@@ -487,6 +488,7 @@ function applySync(msg: any) {
   equipped = msg.equipped && typeof msg.equipped === "object" ? msg.equipped : {};
   gold = Number(msg.gold) || 0;
   stats = msg.stats || deriveStats(inventory, equipped);
+  bridge.walkSpeed = stats.speed;
   if (typeof msg.hp === "number") hp = msg.hp;
   if (typeof msg.mp === "number") mp = msg.mp;
   opened = Array.isArray(msg.opened) ? msg.opened : [];
@@ -574,24 +576,35 @@ const MINI_COLORS: Record<number, string> = {
   [T.Sand]: "#b99b5f", [T.Flower]: "#3d7349", [T.Thorn]: "#1f4a2c", [T.RuneGate]: "#3f6fa8",
 };
 
+let mapGround: HTMLCanvasElement | undefined;
+let mapGroundKey = "";
 function drawMinimap() {
+  if (touchLayout.matches && fieldPanel !== "menu") return;
   const cv = document.getElementById("minimapCanvas") as HTMLCanvasElement | null;
   if (!cv) return;
   const ctx = cv.getContext("2d");
   if (!ctx) return;
   const s = cv.width / MAP_W;
   ctx.imageSmoothingEnabled = false;
-  for (let ty = 0; ty < MAP_H; ty++) {
-    for (let tx = 0; tx < MAP_W; tx++) {
-      let t: number = MAP[ty][tx];
-      if (t === T.Vine && flags.vines) t = T.Dirt;
-      if (t === T.Crack && flags.boulder) t = T.Stone;
-      if (t === T.Thorn && flags.mireGate) t = T.Grass;
-      if (t === T.RuneGate && flags.caveGate) t = T.Stone;
-      ctx.fillStyle = MINI_COLORS[t] ?? "#2c5a3c";
-      ctx.fillRect(Math.floor(tx * s), Math.floor(ty * s), Math.ceil(s), Math.ceil(s));
+  const key = [cv.width, cv.height, +flags.vines, +flags.boulder, +flags.mireGate, +flags.caveGate].join(":");
+  if (!mapGround || mapGroundKey !== key) {
+    mapGround = document.createElement("canvas");
+    mapGround.width = cv.width; mapGround.height = cv.height;
+    const base = mapGround.getContext("2d")!;
+    for (let ty = 0; ty < MAP_H; ty++) {
+      for (let tx = 0; tx < MAP_W; tx++) {
+        let t: number = MAP[ty][tx];
+        if (t === T.Vine && flags.vines) t = T.Dirt;
+        if (t === T.Crack && flags.boulder) t = T.Stone;
+        if (t === T.Thorn && flags.mireGate) t = T.Grass;
+        if (t === T.RuneGate && flags.caveGate) t = T.Stone;
+        base.fillStyle = MINI_COLORS[t] ?? "#2c5a3c";
+        base.fillRect(Math.floor(tx * s), Math.floor(ty * s), Math.ceil(s), Math.ceil(s));
+      }
     }
+    mapGroundKey = key;
   }
+  ctx.drawImage(mapGround, 0, 0);
   const dot = (wx: number, wy: number, color: string, size = 3, border = "#000") => {
     const x = Math.round((wx / TILE) * s - size / 2);
     const y = Math.round((wy / TILE) * s - size / 2);
