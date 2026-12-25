@@ -13,7 +13,7 @@ import { touchLayout } from "./touch";
 import { WalkPreview } from "./walk-preview";
 import { WalkReplay } from "./walk-replay";
 import { DashPreview, DASH_COOLDOWN_MS, DASH_MS } from "./dash-preview";
-import { combatClock, RemoteTrack, ActionLedger, type ActionKind } from "./combat-timeline";
+import { combatClock, RemoteTrack, RemotePlayback, ActionLedger, type ActionKind } from "./combat-timeline";
 import { shakeFactor } from "./comfort";
 import { motionDiag } from "./motion-diagnostics";
 
@@ -60,7 +60,9 @@ interface PlayerView {
   py: number;
   actionUntil: number;
   hurtUntil: number;
-  track: RemoteTrack;
+  playback?: RemotePlayback;
+  lagTag?: Phaser.GameObjects.Text;
+  nextGhostAt?: number;
   prevHp: number;
   tx: number;
   ty: number;
@@ -186,12 +188,12 @@ export class GameScene extends Phaser.Scene {
     this.local?.sprite.setScale(1, 1);
   }
 
-  private dashGhost(v: PlayerView) {
+  private dashGhost(v: PlayerView, life = 160, alpha = 0.34, squash = true) {
     try {
       const g = this.add.image(v.sprite.x, v.sprite.y, v.sprite.texture.key)
-        .setOrigin(0.5, 0.82).setDepth(v.sprite.depth - 1).setAlpha(0.34).setTint(0x9fe8ff)
-        .setScale(v.sprite.scaleX, v.sprite.scaleY);
-      this.tweens.add({ targets: g, alpha: 0, duration: 160, ease: "Quad.easeOut", onComplete: () => g.destroy() });
+        .setOrigin(0.5, 0.82).setDepth(v.sprite.depth - 1).setAlpha(alpha).setTint(0x9fe8ff)
+        .setScale(squash ? v.sprite.scaleX : 1, squash ? v.sprite.scaleY : 1);
+      this.tweens.add({ targets: g, alpha: 0, duration: life, ease: "Quad.easeOut", onComplete: () => g.destroy() });
     } catch { /* trail is cosmetic only */ }
   }
 
@@ -248,12 +250,15 @@ export class GameScene extends Phaser.Scene {
         this.swingFx(v.sprite.x, v.sprite.y, aim, v.data.w ?? "fist", def?.range ?? 40);
       } else this.castFx(v.sprite.x, v.sprite.y, aim);
     }
-    bridge.send({ t: kind, aim, lag: combatClock.rewindMs(), ...(aid ? { aid } : {}) });
+    let playerDelay = 150;
+    for (const other of this.players.values()) if (other !== v && other.playback) playerDelay = Math.max(playerDelay, other.playback.bufferMs);
+    bridge.send({ t: kind, aim, lag: combatClock.rewindMs(), lagP: combatClock.rewindMs(playerDelay), ...(aid ? { aid } : {}) });
   }
   private cadence = new InputCadence();
   resetInputSession() {
     this.actions.reset(); this.telegraphs.clear();
-    for (const views of [this.players, this.enemies, this.projectiles]) for (const v of views.values()) v.track.reset();
+    for (const v of this.players.values()) v.playback?.reset();
+    for (const views of [this.enemies, this.projectiles]) for (const v of views.values()) v.track.reset();
     this.cancelDash(); this.cadence.reset(); this.replay.reset(); this.suspendWalk(performance.now(), 100); }
   private sendInput(keys: MoveKeys, aim: number) {
     const now = performance.now();
@@ -563,6 +568,8 @@ export class GameScene extends Phaser.Scene {
   }
 
   private upgradeLocal(v: PlayerView) {
+    v.playback = undefined;
+    v.lagTag?.destroy(); v.lagTag = undefined;
     if (!v.ring) {
       v.ring = this.add.ellipse(v.sprite.x, v.sprite.y + 2, 28, 11).setStrokeStyle(2, 0x7fe7ff, 0.9).setDepth(v.sprite.depth + 1);
     }
@@ -613,6 +620,7 @@ export class GameScene extends Phaser.Scene {
     if (!s) return;
     if (Array.isArray(s.warnings) || bridge.combatTiming) this.syncWarnings(s.warnings ?? []);
     const cam = this.cameras.main;
+    const recvAt = performance.now();
     for (const ps of s.players || []) {
       const isLocal = ps.name === bridge.localName;
       let v = this.players.get(ps.name);
@@ -624,9 +632,14 @@ export class GameScene extends Phaser.Scene {
           fontFamily: FONT, fontSize: "13px", color: isLocal ? "#ffe08a" : "#eef4ff",
           stroke: "#000000", strokeThickness: 3, fontStyle: isLocal ? "bold" : "normal",
         }).setOrigin(0.5, 1).setDepth(5600);
+        const playback = isLocal ? undefined : new RemotePlayback();
+        const lagTag = isLocal ? undefined : this.add.text(ps.x, ps.y - 52, "", {
+          fontFamily: FONT, fontSize: "11px", color: "#ffd08a", backgroundColor: "#1c140b",
+          padding: { x: 5, y: 2 }, stroke: "#000000", strokeThickness: 2,
+        }).setOrigin(0.5, 1).setDepth(5601).setVisible(false);
         v = {
           name: ps.name, sprite, label, base, dir: "down", animT: Math.random() * 2, moving: false,
-          px: ps.x, py: ps.y, actionUntil: 0, hurtUntil: 0, track: new RemoteTrack(), prevHp: ps.hp, tx: ps.x, ty: ps.y, data: ps,
+          px: ps.x, py: ps.y, actionUntil: 0, hurtUntil: 0, playback, lagTag, prevHp: ps.hp, tx: ps.x, ty: ps.y, data: ps,
         };
         this.players.set(ps.name, v);
         if (isLocal) this.upgradeLocal(v);
@@ -651,7 +664,7 @@ export class GameScene extends Phaser.Scene {
         const nd = Number(ps.nd);
         if (Number.isFinite(nd) && nd >= 0) this.nextDashAt = Math.max(this.nextDashAt, t + nd);
       }
-      if (!isLocal) v.track.add(s.now, ps.x, ps.y, wasDead !== !!ps.dead);
+      if (!isLocal) v.playback?.add(s.now, ps.x, ps.y, wasDead !== !!ps.dead, recvAt);
       if (ps.hp < v.prevHp && !ps.dead) v.hurtUntil = this.time.now + 160;
       v.prevHp = ps.hp;
       v.data = ps;
@@ -665,7 +678,7 @@ export class GameScene extends Phaser.Scene {
     }
     for (const [name, v] of [...this.players]) {
       if ((s.players || []).some((p: any) => p.name === name)) continue;
-      v.sprite.destroy(); v.label.destroy(); v.ring?.destroy();
+      v.sprite.destroy(); v.label.destroy(); v.ring?.destroy(); v.lagTag?.destroy();
       this.players.delete(name);
       if (this.local === v) this.local = undefined;
     }
@@ -840,7 +853,7 @@ export class GameScene extends Phaser.Scene {
     if ((m.kind === "travel" || m.kind === "blink") && m.user !== localName) {
       const v = this.players.get(m.user);
       if (v && Number.isFinite(m.x2) && Number.isFinite(m.y2)) {
-        v.track.reset(); v.sprite.setPosition(m.x2,m.y2); v.tx=m.x2; v.ty=m.y2;
+        v.playback?.reset(); v.sprite.setPosition(m.x2,m.y2); v.tx=m.x2; v.ty=m.y2;
       }
     }
     if (m.user === localName && (m.kind === "travel" || m.kind === "blink" || m.kind === "respawn")) this.cancelDash();
@@ -1205,9 +1218,11 @@ export class GameScene extends Phaser.Scene {
         preview = this.walkPreview.step(v.sprite, v.tx, v.ty, dx, dy,
           bridge.walkSpeed, dt, frameAt, this.stand, replayed);
       }
-      if (!preview && !dashing && (isLocal || !v.track.draw(v.sprite, renderAt))) {
-        v.sprite.x += (v.tx - v.sprite.x) * f;
-        v.sprite.y += (v.ty - v.sprite.y) * f;
+      if (!preview && !dashing) {
+        if (isLocal || !v.playback?.draw(v.sprite, perf, combatClock)) {
+          v.sprite.x += (v.tx - v.sprite.x) * f;
+          v.sprite.y += (v.ty - v.sprite.y) * f;
+        }
       }
       const mdx = v.sprite.x - v.px;
       const mdy = v.sprite.y - v.py;
@@ -1244,6 +1259,15 @@ export class GameScene extends Phaser.Scene {
         if (rolling && perf >= this.nextGhostAt) {
           this.nextGhostAt = perf + 42;
           this.dashGhost(v);
+        }
+      } else if (v.playback && v.lagTag) {
+        const st = v.playback.state;
+        const lagging = st.lagging && !v.data.dead;
+        v.lagTag.setVisible(lagging);
+        if (lagging) v.lagTag.setText(`延迟 ${st.lagMs}ms`).setPosition(v.sprite.x, top - 24);
+        if (st.extrapolating && !v.data.dead && perf >= (v.nextGhostAt ?? 0)) {
+          v.nextGhostAt = perf + 70;
+          this.dashGhost(v, 210, 0.22, false);
         }
       }
     }

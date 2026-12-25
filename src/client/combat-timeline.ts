@@ -40,9 +40,15 @@ export class ServerTimeline {
   // How far behind "now" the client is rendering remote targets: one-way
   // transit up to send + one-way transit back down + presentation buffer.
   // Capped at the server's history rewind limit.
-  rewindMs() {
+  rewindMs(remoteDelay = this.delay) {
     if (!Number.isFinite(this.offset)) return 0;
-    return Math.max(0, Math.min(300, Math.round(this.transit * 2 + this.delay)));
+    const presentation = Math.max(this.delay, Number.isFinite(remoteDelay) ? remoteDelay : this.delay);
+    return Math.max(0, Math.min(300, Math.round(this.transit * 2 + presentation)));
+  }
+  // Server clock at a browser monotonic timestamp, before subtracting transit
+  // or a per-actor presentation buffer.
+  baseTime(local: number) {
+    return Number.isFinite(this.offset) ? this.offset + local : -Infinity;
   }
   renderTime(local: number) {
     if (!Number.isFinite(this.offset)) return -Infinity;
@@ -74,7 +80,11 @@ type Sample = { t: number; x: number; y: number };
 export class RemoteTrack {
   private points: Sample[] = [];
   private lastMoved = -Infinity;
-  reset() { this.points.length = 0; this.lastMoved=-Infinity; }
+  private tailVX = 0;
+  private tailVY = 0;
+  reset() { this.points.length = 0; this.lastMoved = -Infinity; this.tailVX = 0; this.tailVY = 0; }
+  // True after a moving sample, false once a stationary sample arrives.
+  get moving() { return Math.hypot(this.tailVX, this.tailVY) > 0.02; }
   add(t: number, x: number, y: number, cut = false) {
     if (!Number.isFinite(t) || !Number.isFinite(x) || !Number.isFinite(y)) return;
     const old = this.points.at(-1);
@@ -95,17 +105,101 @@ export class RemoteTrack {
       }
     }
     if (!old || cut || this.lastMoved === -Infinity || old.x !== x || old.y !== y) this.lastMoved=t;
+    const prev = this.points.at(-1);
+    if (prev && t > prev.t) {
+      this.tailVX = (x - prev.x) / (t - prev.t);
+      this.tailVY = (y - prev.y) / (t - prev.t);
+    } else if (!prev) {
+      this.tailVX = 0; this.tailVY = 0;
+    }
     this.points.push({ t, x, y });
     if (this.points.length > 32) this.points.shift();
   }
-  draw(out: { x: number; y: number }, t: number): boolean {
+  draw(out: { x: number; y: number }, t: number, maxExtrapolation = 0, settleMs = 220): boolean {
     if (!this.points.length || !Number.isFinite(t)) return false;
     while (this.points.length > 1 && this.points[1].t <= t) this.points.shift();
     const [a,b] = this.points;
-    const f = b ? Math.min(1,Math.max(0,(t-a.t)/(b.t-a.t))) : 0;
-    out.x = b ? a.x + (b.x-a.x)*f : a.x;
-    out.y = b ? a.y + (b.y-a.y)*f : a.y;
+    if (b) {
+      const f = Math.min(1, Math.max(0, (t - a.t) / (b.t - a.t)));
+      out.x = a.x + (b.x - a.x) * f;
+      out.y = a.y + (b.y - a.y) * f;
+    } else {
+      // Bounded dead reckoning past the last sample, then ease back to the
+      // last authoritative position if no correction arrives.
+      const over = Math.max(0, t - a.t);
+      const extra = Math.min(maxExtrapolation, over);
+      const k = over > maxExtrapolation ? Math.max(0, 1 - (over - maxExtrapolation) / Math.max(1, settleMs)) : 1;
+      out.x = a.x + this.tailVX * extra * k;
+      out.y = a.y + this.tailVY * extra * k;
+    }
     return true;
+  }
+}
+export interface RemotePlaybackState {
+  extrapolating: boolean;
+  lagging: boolean;
+  lagMs: number;
+  bufferMs: number;
+}
+// Independent per-actor playhead for other players. The long buffer absorbs
+// jitter; a short glide masks a stalled snapshot, then settles on the last
+// authoritative point. Never used for local input or server hit checks.
+export class RemotePlayback {
+  private track = new RemoteTrack();
+  private cursor = -Infinity;
+  private drawAt = -Infinity;
+  private seenAt = -Infinity;
+  private stamp = -Infinity;
+  private buffer = 150;
+  readonly state: RemotePlaybackState = { extrapolating: false, lagging: false, lagMs: 0, bufferMs: 150 };
+  minDelay: number; maxDelay: number; maxExtrapolation: number; settleMs: number;
+  constructor(minDelay = 150, maxDelay = 250, maxExtrapolation = 120, settleMs = 220) {
+    this.minDelay = minDelay; this.maxDelay = maxDelay;
+    this.maxExtrapolation = maxExtrapolation; this.settleMs = settleMs;
+  }
+  get bufferMs() { return this.buffer; }
+  reset() {
+    this.track.reset();
+    this.cursor = this.drawAt = this.seenAt = this.stamp = -Infinity;
+    this.buffer = this.minDelay;
+    Object.assign(this.state, { extrapolating: false, lagging: false, lagMs: 0, bufferMs: this.buffer });
+  }
+  add(t: number, x: number, y: number, cut = false, received = NaN) {
+    if (Number.isFinite(received)) {
+      const localDt = received - this.seenAt, sourceDt = t - this.stamp;
+      if (Number.isFinite(this.seenAt) && localDt > 250 && sourceDt > 350) this.cursor = -Infinity;
+      if (localDt < 2000 && sourceDt > 0 && sourceDt < 300 && localDt > sourceDt + 28) {
+        this.buffer = Math.min(this.maxDelay, Math.max(this.buffer, this.minDelay + localDt - sourceDt));
+      } else if (Number.isFinite(localDt) && localDt > 0) {
+        this.buffer = Math.max(this.minDelay, this.buffer - Math.min(localDt, 200) * 0.028);
+      }
+      if (Number.isFinite(t) && t >= this.stamp) { this.seenAt = received; this.stamp = t; }
+    }
+    this.track.add(t, x, y, cut);
+  }
+  draw(out: { x: number; y: number }, local: number, clock: ServerTimeline): boolean {
+    const base = clock.baseTime(local);
+    if (!Number.isFinite(base) || !Number.isFinite(local) || !Number.isFinite(this.stamp) || !Number.isFinite(this.seenAt)) return false;
+    const target = base - this.buffer;
+    if (!Number.isFinite(this.cursor) || local - this.drawAt > 1500) this.cursor = target;
+    else {
+      const elapsed = Math.max(0, local - this.drawAt);
+      const debt = target - this.cursor - elapsed;
+      const rate = 1 + Math.max(0, Math.min(0.85, (debt - 10) / 80));
+      const step = Math.max(0, Math.min(elapsed * rate, Math.max(elapsed * 0.78, target - this.cursor)));
+      this.cursor += step;
+    }
+    this.cursor = Math.min(this.stamp + this.maxExtrapolation + this.settleMs, this.cursor);
+    this.drawAt = local;
+    const ok = this.track.draw(out, this.cursor, this.maxExtrapolation, this.settleMs);
+    const over = this.cursor - this.stamp;
+    const extrapolating = over > 0.5 && over < this.maxExtrapolation + this.settleMs && this.track.moving;
+    const since = Math.max(0, local - this.seenAt);
+    this.state.extrapolating = extrapolating;
+    this.state.lagging = extrapolating && since > 200;
+    this.state.lagMs = Math.round(since);
+    this.state.bufferMs = Math.round(this.buffer);
+    return ok;
   }
 }
 export type ActionKind = "attack" | "cast";

@@ -2067,7 +2067,7 @@ export class World extends DurableObject {
       }
       case "attack":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
-        this.tryAttack(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag); break;
+        this.tryAttack(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag, msg.lagP); break;
       case "cast":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
         this.tryCast(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag); break;
@@ -2089,10 +2089,12 @@ export class World extends DurableObject {
     }
   }
 
-  private tryAttack(p: P, now: number, aid?: number, lagRaw?: unknown) {
+  private tryAttack(p: P, now: number, aid?: number, lagRaw?: unknown, lagPlayerRaw?: unknown) {
     if (p.dead || now < p.nextAttack) return;
     const lag = clampLag(lagRaw), when = now - lag;
+    const lagP = clampLag(lagPlayerRaw ?? lagRaw), whenP = now - lagP;
     const view = (id: string, x: number, y: number) => lag > 0 ? this.history.at(id, when) ?? { x, y } : { x, y };
+    const viewPlayer = (id: string, x: number, y: number) => lagP > 0 ? this.history.at(id, whenP) ?? { x, y } : { x, y };
     const w = this.equippedDef(p, "weapon");
     const st = p.stats;
     const range = st.range, arc = st.arc, dmg = st.dmg;
@@ -2128,7 +2130,7 @@ export class World extends DurableObject {
     // 近战 PvP
     for (const other of this.players.values()) {
       if (other === p || !this.canPvp(p, other)) continue;
-      const op = view(`p:${other.name}`, other.x, other.y);
+      const op = viewPlayer(`p:${other.name}`, other.x, other.y);
       const dx = op.x - p.x, dy = op.y - p.y;
       const d = Math.hypot(dx, dy);
       if (d > range + 10) continue;
