@@ -11,6 +11,7 @@
     "deploy": "vite build && wrangler deploy",
     "admin": "node scripts/admin.mjs",
     "test:smoke": "node scripts/smoke.mjs",
+    "test:economy": "node scripts/test-economy.mjs",
     "test:world": "node scripts/test-world.mjs",
     "bench:quota": "python3 scripts/bench-quota.py",
     "test:world:long": "node scripts/test-world.mjs --extended"

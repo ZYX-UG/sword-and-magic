@@ -1,3 +1,4 @@
+import { AuthBudget } from "./socket-policy";
 import { World } from "./world";
 
 export { World };
@@ -14,6 +15,7 @@ const SESSION_COOKIE = "sm_session";
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const PBKDF2_ITERATIONS = 50000;
 const USERNAME_RE = /^[A-Za-z0-9_\u4e00-\u9fff]{2,16}$/;
+const authBudget = new AuthBudget();
 const enc = new TextEncoder();
 
 function toHex(buf: ArrayBuffer | Uint8Array): string {
@@ -99,11 +101,11 @@ async function currentUser(request: Request, env: Env): Promise<{ username: stri
   return { username: session.username, tokenHash };
 }
 
-async function issueSession(username: string, request: Request, env: Env): Promise<string> {
+async function issueSession(username: string, verifiedHash: string, request: Request, env: Env): Promise<string | null> {
   const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = toHex(tokenBytes);
   const tokenHash = await sha256Hex(token);
-  await world(env).createSession(tokenHash, username, SESSION_TTL_MS);
+  if (!await world(env).createSession(tokenHash, username, SESSION_TTL_MS, verifiedHash)) return null;
   return sessionCookie(token, request, Math.floor(SESSION_TTL_MS / 1000));
 }
 
@@ -114,6 +116,13 @@ function validPassword(pw: unknown): pw is string {
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
   const path = url.pathname;
   const method = request.method.toUpperCase();
+  const origin = request.headers.get("Origin");
+  if (method === "POST" && origin && origin !== url.origin) return json({ error: "bad origin" }, 403);
+  if (method === "POST" && (path === "/api/login" || path === "/api/register")) {
+    const wait = authBudget.take(path === "/api/login" ? "login" : "register",
+      request.headers.get("CF-Connecting-IP") || "local", Date.now());
+    if (wait) return json({ error: "尝试过于频繁，请稍后再试" }, 429, { "Retry-After": String(wait) });
+  }
   const stub = world(env);
 
   if (path === "/api/health" && method === "GET") return json({ ok: true, version: VERSION });
@@ -131,7 +140,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       const { salt, hash } = await hashPassword(password);
       const ok = await stub.createUser(username, salt, hash);
       if (!ok) return json({ error: "用户名已被注册" }, 409);
-      const cookie = await issueSession(username, request, env);
+      const cookie = await issueSession(username, hash, request, env);
+      if (!cookie) return json({ error: "会话未建立，请重新登录" }, 401);
       return json({ ok: true, username }, 200, { "Set-Cookie": cookie });
     } catch (e) {
       console.error("register error", e);
@@ -154,7 +164,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       }
       const { hash } = await hashPassword(password, auth.salt);
       if (!safeEqual(hash, auth.hash)) return json({ error: "用户名或密码错误" }, 401);
-      const cookie = await issueSession(username, request, env);
+      const cookie = await issueSession(username, hash, request, env);
+      if (!cookie) return json({ error: "会话未建立，请重新登录" }, 401);
       return json({ ok: true, username }, 200, { "Set-Cookie": cookie });
     } catch (e) {
       console.error("login error", e);
@@ -169,8 +180,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   }
 
   if (path === "/api/logout" && method === "POST") {
-    const user = await currentUser(request, env);
-    if (user) await stub.deleteSession(user.tokenHash);
+    const token = getCookie(request, SESSION_COOKIE);
+    if (token && /^[a-f0-9]{64}$/.test(token)) await stub.deleteSession(await sha256Hex(token));
     return json({ ok: true }, 200, { "Set-Cookie": sessionCookie("", request, 0) });
   }
 
@@ -210,14 +221,15 @@ export default {
       if (url.pathname === "/ws") {
         const origin = request.headers.get("Origin");
         if (origin) {
-          let ok = false;
-          try { ok = new URL(origin).host === url.host; } catch { ok = false; }
-          if (!ok) return json({ error: "bad origin" }, 403);
+          if (origin !== url.origin) return json({ error: "bad origin" }, 403);
         }
-        const user = await currentUser(request, env);
-        if (!user) return json({ error: "未登录" }, 401);
+        const token = getCookie(request, SESSION_COOKIE);
+        if (!token || !/^[a-f0-9]{64}$/.test(token)) return json({ error: "未登录" }, 401);
         const headers = new Headers(request.headers);
-        headers.set("x-user", user.username);
+        // Never trust an identity from inbound headers. Validate the session in
+        // the same DO turn that accepts the socket, not in a preceding RPC.
+        headers.delete("x-user");
+        headers.set("x-session-hash", await sha256Hex(token));
         return world(env).fetch(new Request(request, { headers }));
       }
       return env.ASSETS.fetch(request);
