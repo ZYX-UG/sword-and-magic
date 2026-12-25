@@ -35,95 +35,95 @@ function make(scene: Phaser.Scene, key: string, w: number, h: number, draw: (ctx
 
 // ---------- tiles ----------
 function grassTile(ctx: Ctx, v: number) {
-  px(ctx, 0, 0, 32, 32, "#3d784a");
+  px(ctx, 0, 0, 32, 32, "#2f6e5d");
   const r = rng(11 + v * 97);
   for (let i = 0; i < 26; i++) {
     const x = Math.floor(r() * 15) * 2, y = Math.floor(r() * 15) * 2;
-    const c = r() < 0.5 ? "#356b42" : r() < 0.7 ? "#478857" : "#50915e";
+    const c = r() < 0.5 ? "#296254" : r() < 0.7 ? "#3b8671" : "#4a9a81";
     px(ctx, x, y, 2, 2, c);
   }
   for (let i = 0; i < 5; i++) {
     const x = 2 + Math.floor(r() * 13) * 2, y = 2 + Math.floor(r() * 13) * 2;
-    px(ctx, x, y, 2, 4, "#46895a");
-    px(ctx, x + 2, y, 2, 2, "#50935f");
+    px(ctx, x, y, 2, 4, "#3d8a72");
+    px(ctx, x + 2, y, 2, 2, "#57a58a");
   }
 }
 
 function dirtTile(ctx: Ctx, v: number) {
-  px(ctx, 0, 0, 32, 32, "#775a3c");
+  px(ctx, 0, 0, 32, 32, "#86633f");
   const r = rng(31 + v * 131);
   for (let i = 0; i < 18; i++) {
     const x = Math.floor(r() * 15) * 2, y = Math.floor(r() * 15) * 2;
-    px(ctx, x, y, r() < 0.35 ? 4 : 2, 2, r() < 0.5 ? "#6a4f35" : "#866649");
+    px(ctx, x, y, r() < 0.35 ? 4 : 2, 2, r() < 0.5 ? "#765334" : "#99754f");
   }
   for (let i = 0; i < 5; i++) {
     const x = Math.floor(r() * 14) * 2 + 1, y = Math.floor(r() * 14) * 2 + 1;
-    px(ctx, x, y, 2, 1, "#96785a");
+    px(ctx, x, y, 2, 1, "#b08a60");
   }
 }
 
 function stoneTile(ctx: Ctx, v: number) {
-  px(ctx, 0, 0, 32, 32, "#5c6572");
+  px(ctx, 0, 0, 32, 32, "#4b5d68");
   // 砖缝
-  px(ctx, 0, 0, 32, 1, "#4a5360");
-  px(ctx, 0, 16, 32, 1, "#48505d");
-  px(ctx, 0, 0, 1, 32, "#4a5360");
-  px(ctx, 16, 0, 1, 16, "#4a5360");
-  px(ctx, 8, 16, 1, 16, "#4a5360");
-  px(ctx, 24, 16, 1, 16, "#4a5360");
+  px(ctx, 0, 0, 32, 1, "#34454f");
+  px(ctx, 0, 16, 32, 1, "#33434d");
+  px(ctx, 0, 0, 1, 32, "#34454f");
+  px(ctx, 16, 0, 1, 16, "#34454f");
+  px(ctx, 8, 16, 1, 16, "#34454f");
+  px(ctx, 24, 16, 1, 16, "#34454f");
   // 高光
-  px(ctx, 1, 1, 15, 1, "#6b7483");
-  px(ctx, 1, 17, 7, 1, "#6b7483");
-  px(ctx, 17, 1, 15, 1, "#66707e");
-  px(ctx, 9, 17, 15, 1, "#68727f");
+  px(ctx, 1, 1, 15, 1, "#637b87");
+  px(ctx, 1, 17, 7, 1, "#5d7480");
+  px(ctx, 17, 1, 15, 1, "#5f7783");
+  px(ctx, 9, 17, 15, 1, "#617985");
   const r = rng(53 + v * 177);
   for (let i = 0; i < 10; i++) {
-    px(ctx, Math.floor(r() * 30), Math.floor(r() * 30), 1, 1, r() < 0.5 ? "#525a67" : "#67707c");
+    px(ctx, Math.floor(r() * 30), Math.floor(r() * 30), 1, 1, r() < 0.5 ? "#42535d" : "#5a717d");
   }
   if (v === 2) {
-    px(ctx, 20, 21, 5, 1, "#3f4753");
-    px(ctx, 22, 22, 3, 1, "#3f4753");
+    px(ctx, 20, 21, 5, 1, "#2e3d47");
+    px(ctx, 22, 22, 3, 1, "#2e3d47");
   }
 }
 
 function sandTile(ctx: Ctx, v: number) {
-  px(ctx, 0, 0, 32, 32, "#c7a862");
+  px(ctx, 0, 0, 32, 32, "#c9aa6a");
   const r = rng(71 + v * 199);
   for (let i = 0; i < 22; i++) {
     const x = Math.floor(r() * 15) * 2, y = Math.floor(r() * 15) * 2;
-    px(ctx, x, y, 2, 2, r() < 0.5 ? "#b89754" : "#d4b874");
+    px(ctx, x, y, 2, 2, r() < 0.5 ? "#b39355" : "#dcc085");
   }
   for (let i = 0; i < 4; i++) {
-    px(ctx, Math.floor(r() * 26), Math.floor(r() * 30), 6, 1, "#b3904f");
+    px(ctx, Math.floor(r() * 26), Math.floor(r() * 30), 6, 1, "#a98a50");
   }
 }
 
 function waterTile(ctx: Ctx, v: number) {
-  px(ctx, 0, 0, 32, 32, "#2b6aa3");
+  px(ctx, 0, 0, 32, 32, "#1d5c78");
   for (let i = 0; i < 3; i++) {
-    px(ctx, 0, 8 + i * 9, 32, 2, i % 2 ? "#255c92" : "#2f73ae");
+    px(ctx, 0, 8 + i * 9, 32, 2, i % 2 ? "#174e68" : "#236c8a");
   }
   const r = rng(91 + v * 223);
   for (let i = 0; i < 7; i++) {
     const x = Math.floor(r() * 12) * 2, y = Math.floor(r() * 15) * 2;
-    px(ctx, x, y, 6, 1, "#4a8dc6");
-    px(ctx, x + 2, y + 1, 4, 1, "#5a9bd2");
+    px(ctx, x, y, 6, 1, "#3f8aa3");
+    px(ctx, x + 2, y + 1, 4, 1, "#5ca4b8");
   }
-  px(ctx, 2, 2, 3, 1, "#9fd0f0");
-  px(ctx, 18, 20, 3, 1, "#9fd0f0");
+  px(ctx, 2, 2, 3, 1, "#bfe6ef");
+  px(ctx, 18, 20, 3, 1, "#bfe6ef");
 }
 
 function wallTile(ctx: Ctx, v: number) {
-  px(ctx, 0, 0, 32, 32, "#1d222b");
+  px(ctx, 0, 0, 32, 32, "#1b2430");
   for (let by = 0; by < 2; by++) {
     for (let bx = 0; bx < 2; bx++) {
       const ox = bx * 16 + (by % 2 ? 8 : 0);
       const x = ox % 32;
-      px(ctx, x, by * 16, 16, 15, "#353c48");
-      px(ctx, x, by * 16, 16, 2, "#4a5362");
-      px(ctx, x, by * 16, 2, 15, "#3f4755");
+      px(ctx, x, by * 16, 16, 15, "#2e3c4a");
+      px(ctx, x, by * 16, 16, 2, "#44576a");
+      px(ctx, x, by * 16, 2, 15, "#37495a");
       const r = rng(v * 31 + bx * 7 + by * 13 + 5);
-      for (let i = 0; i < 5; i++) px(ctx, (x + Math.floor(r() * 13)) % 32, by * 16 + 3 + Math.floor(r() * 11), 2, 1, r() < 0.5 ? "#2c333e" : "#3d4552");
+      for (let i = 0; i < 5; i++) px(ctx, (x + Math.floor(r() * 13)) % 32, by * 16 + 3 + Math.floor(r() * 11), 2, 1, r() < 0.5 ? "#24313d" : "#3a4d5e");
     }
   }
 }
@@ -139,6 +139,46 @@ function flowerLayer(ctx: Ctx, v: number) {
   }
 }
 
+function voidTile(ctx: Ctx, v: number) {
+  px(ctx, 0, 0, 32, 32, "#070a1e");
+  const r = rng(211 + v * 83);
+  for (let i = 0; i < 3; i++) {
+    const x = Math.floor(r() * 28), y = Math.floor(r() * 26);
+    px(ctx, x, y, 6, 4, i % 2 ? "#0c1130" : "#10173a");
+  }
+  for (let i = 0; i < 9; i++) {
+    const x = Math.floor(r() * 31), y = Math.floor(r() * 31);
+    const big = r() < 0.28;
+    px(ctx, x, y, big ? 2 : 1, big ? 2 : 1, big ? "#f3e8ff" : r() < 0.5 ? "#a9c6ff" : "#7068c9");
+    if (big) { px(ctx, x, y, 1, 1, "#ffffff"); px(ctx, x - 1, y + 1, 1, 1, "#9aa8ff"); }
+  }
+}
+
+function starTile(ctx: Ctx, v: number) {
+  px(ctx, 0, 0, 32, 32, "#8e8bb7");
+  px(ctx, 0, 0, 32, 2, "#c5c2e6");
+  px(ctx, 0, 0, 2, 32, "#b1aed6");
+  px(ctx, 0, 30, 32, 2, "#5c5886");
+  px(ctx, 30, 0, 2, 32, "#6a6696");
+  ctx.strokeStyle = "#77739f";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(3.5, 3.5, 25, 25);
+  px(ctx, 6, 6, 20, 1, "#a6a2cd");
+  px(ctx, 6, 6, 1, 20, "#a6a2cd");
+  // 星纹马赛克
+  const r = rng(251 + v * 107);
+  for (let i = 0; i < 10; i++) {
+    const x = 4 + Math.floor(r() * 22), y = 4 + Math.floor(r() * 22);
+    px(ctx, x, y, r() < 0.25 ? 3 : 2, 2, r() < 0.5 ? "#7d79a8" : "#a19dc9");
+  }
+  const star = [[16, 9], [19, 16], [16, 23], [13, 16]];
+  for (const [x, y] of star) px(ctx, x - 1, y - 1, 2, 2, "#f8e8b0");
+  px(ctx, 15, 15, 2, 2, "#fff7dc");
+  if (v === 2) {
+    px(ctx, 23, 22, 4, 1, "#56527d"); px(ctx, 25, 23, 2, 1, "#56527d");
+  }
+}
+
 export function createTileTextures(scene: Phaser.Scene) {
   for (let v = 0; v < 3; v++) {
     make(scene, `t_grass_${v}`, 32, 32, (c) => grassTile(c, v));
@@ -147,6 +187,8 @@ export function createTileTextures(scene: Phaser.Scene) {
     make(scene, `t_sand_${v}`, 32, 32, (c) => sandTile(c, v));
     make(scene, `t_water_${v}`, 32, 32, (c) => waterTile(c, v));
     make(scene, `t_wall_${v}`, 32, 32, (c) => wallTile(c, v));
+    make(scene, `t_void_${v}`, 32, 32, (c) => voidTile(c, v));
+    make(scene, `t_star_${v}`, 32, 32, (c) => starTile(c, v));
   }
 }
 
@@ -690,6 +732,145 @@ function cavebossTex(ctx: Ctx) {
   px(ctx, 26, 45, 8, 3, "#3d3527");
 }
 
+function starSealTex(ctx: Ctx, on: boolean) {
+  ellipse(ctx, 16, 40, 12, 3, "rgba(0,0,0,0.35)");
+  px(ctx, 7, 36, 18, 5, "#4b4670");
+  px(ctx, 7, 36, 18, 1, "#8c84c4");
+  px(ctx, 11, 18, 10, 18, "#6b6496");
+  px(ctx, 11, 18, 3, 18, "#a59dd6");
+  px(ctx, 19, 18, 2, 18, "#47426a");
+  px(ctx, 8, 16, 16, 4, "#8f86c4");
+  const glow = on ? "#ffe08a" : "#4c4a6b";
+  const core = on ? "#fff9de" : "#6a6790";
+  ellipse(ctx, 16, 12, on ? 11 : 7, on ? 11 : 7, on ? "rgba(255,220,130,0.28)" : "rgba(0,0,0,0.18)");
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    const rad = i % 2 === 0 ? 8 : 3.6;
+    const x = 16 + Math.cos(a) * rad, y = 12 + Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath(); ctx.fill();
+  ellipse(ctx, 16, 12, on ? 2.6 : 2, on ? 2.6 : 2, core);
+}
+
+function starGateTex(ctx: Ctx) {
+  px(ctx, 0, 0, 32, 32, "rgba(18,14,48,0.92)");
+  ctx.strokeStyle = "#f0c36a";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(3, 3, 26, 26);
+  ctx.strokeStyle = "#8f86d8";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(16, 16, 9, 0, Math.PI * 2); ctx.stroke();
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2 + Math.PI / 4;
+    px(ctx, 15 + Math.round(Math.cos(a) * 8), 15 + Math.round(Math.sin(a) * 8), 2, 2, "#ffe9a6");
+  }
+  px(ctx, 15, 15, 2, 2, "#ffffff");
+}
+
+function starDoorTex(ctx: Ctx) {
+  px(ctx, 0, 0, 32, 32, "rgba(255,214,120,0.22)");
+  ctx.strokeStyle = "#ffe2a0";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(2, 2, 28, 28);
+  ctx.beginPath(); ctx.moveTo(2, 16); ctx.lineTo(30, 16); ctx.moveTo(16, 2); ctx.lineTo(16, 30); ctx.stroke();
+  ctx.strokeStyle = "#b7a2ff"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(2, 2); ctx.lineTo(30, 30); ctx.moveTo(30, 2); ctx.lineTo(2, 30); ctx.stroke();
+  px(ctx, 15, 15, 2, 2, "#fffbe6");
+  for (const [x, y] of [[5, 5], [25, 5], [5, 25], [25, 25]]) px(ctx, x, y, 2, 2, "#fff7d0");
+}
+
+function cometTex(ctx: Ctx) {
+  ellipse(ctx, 20, 27, 14, 3, "rgba(0,0,0,0.3)");
+  // 彗尾
+  px(ctx, 3, 6, 10, 4, "#5c7ee8"); px(ctx, 8, 10, 12, 4, "#7bb7ff"); px(ctx, 1, 12, 8, 3, "#3c5bc4");
+  px(ctx, 26, 5, 9, 4, "#7bb7ff"); px(ctx, 22, 9, 8, 3, "#a5d4ff");
+  ellipse(ctx, 20, 18, 13, 11, "#2c3f8f");
+  ellipse(ctx, 20, 18, 11, 9, "#4f8cf0");
+  ellipse(ctx, 19, 17, 7, 6, "#a7dcff");
+  ellipse(ctx, 18, 16, 3, 3, "#f5fdff");
+  px(ctx, 12, 18, 4, 5, "#101a44"); px(ctx, 24, 18, 4, 5, "#101a44");
+  px(ctx, 13, 19, 2, 2, "#ffe08a"); px(ctx, 25, 19, 2, 2, "#ffe08a");
+  px(ctx, 18, 23, 4, 1, "#1a2a66");
+  px(ctx, 8, 15, 3, 3, "#ffe9a6"); px(ctx, 31, 12, 2, 2, "#fff3c8"); px(ctx, 29, 27, 2, 2, "#b3cfff");
+}
+
+function stararcherTex(ctx: Ctx) {
+  ellipse(ctx, 17, 38, 11, 3, "rgba(0,0,0,0.3)");
+  // 星辉披风
+  px(ctx, 9, 18, 16, 18, "#272a5c"); px(ctx, 8, 28, 4, 9, "#1c1f47"); px(ctx, 22, 28, 4, 9, "#1c1f47");
+  // 腿与甲靴
+  px(ctx, 11, 31, 5, 7, "#2b3358"); px(ctx, 18, 31, 5, 7, "#2b3358");
+  px(ctx, 10, 36, 7, 2, "#d9b25a"); px(ctx, 17, 36, 7, 2, "#d9b25a");
+  // 胸甲
+  px(ctx, 10, 15, 14, 13, "#6d7fd6"); px(ctx, 10, 15, 3, 13, "#a9b6f5"); px(ctx, 21, 15, 3, 13, "#3d4a95");
+  px(ctx, 12, 20, 10, 3, "#f0c96a"); px(ctx, 16, 22, 2, 3, "#fff6d0");
+  // 肩甲
+  px(ctx, 7, 16, 5, 5, "#f0c96a"); px(ctx, 22, 16, 5, 5, "#f0c96a");
+  // 头与星冠
+  px(ctx, 12, 5, 10, 9, "#ffe2c2"); px(ctx, 11, 4, 12, 4, "#3a3f7a"); px(ctx, 13, 2, 8, 2, "#f0c96a");
+  px(ctx, 14, 9, 2, 2, "#1f2140"); px(ctx, 19, 9, 2, 2, "#1f2140");
+  px(ctx, 13, 3, 2, 2, "#7fe8ff"); px(ctx, 16, 1, 2, 2, "#fff3c8"); px(ctx, 20, 3, 2, 2, "#7fe8ff");
+  // 星弓
+  ctx.strokeStyle = "#f0c96a"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(25, 22, 11, -1.2, 1.2); ctx.stroke();
+  px(ctx, 30, 12, 1, 21, "#e8f3ff"); px(ctx, 27, 21, 4, 2, "#9fe8ff");
+  px(ctx, 26, 21, 2, 2, "#fff7d0");
+}
+
+function voidpriestTex(ctx: Ctx) {
+  ellipse(ctx, 17, 38, 12, 3, "rgba(0,0,0,0.32)");
+  // 虚空法杖
+  px(ctx, 28, 8, 2, 30, "#5a4677"); px(ctx, 27, 7, 4, 4, "#b177ff"); px(ctx, 28, 5, 2, 2, "#f0dcff");
+  // 长袍
+  px(ctx, 8, 16, 18, 21, "#2c2156"); px(ctx, 11, 19, 12, 18, "#44327d");
+  px(ctx, 8, 34, 18, 3, "#1b1438"); px(ctx, 15, 26, 4, 10, "#7be0ff"); px(ctx, 16, 24, 2, 3, "#e6fbff");
+  px(ctx, 11, 22, 12, 2, "#f0c96a");
+  // 兜帽
+  px(ctx, 10, 4, 14, 14, "#372869"); px(ctx, 10, 4, 14, 3, "#5a46a6"); px(ctx, 13, 10, 9, 7, "#0b071b");
+  px(ctx, 14, 12, 2, 2, "#b58cff"); px(ctx, 19, 12, 2, 2, "#b58cff");
+  // 星环
+  ctx.strokeStyle = "#f0c96a"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(17, 18, 15, -2.5, -0.7); ctx.stroke();
+  px(ctx, 3, 8, 3, 3, "#8be8ff"); px(ctx, 30, 18, 2, 2, "#ffe9a6");
+}
+
+function starlordTex(ctx: Ctx) {
+  ellipse(ctx, 36, 78, 26, 6, "rgba(0,0,0,0.38)");
+  // 星环背光
+  ellipse(ctx, 36, 38, 32, 32, "rgba(110,120,255,0.16)");
+  ctx.strokeStyle = "#f0c96a"; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(36, 38, 31, -2.7, -0.45); ctx.stroke();
+  // 腿与战靴
+  px(ctx, 24, 62, 10, 14, "#2d2f66"); px(ctx, 38, 62, 10, 14, "#2d2f66");
+  px(ctx, 22, 73, 14, 4, "#d9b25a"); px(ctx, 36, 73, 14, 4, "#d9b25a");
+  px(ctx, 26, 65, 2, 8, "#8d9bff"); px(ctx, 40, 65, 2, 8, "#8d9bff");
+  // 披风
+  px(ctx, 16, 36, 8, 30, "#1d1b47"); px(ctx, 48, 36, 8, 30, "#1d1b47");
+  // 躯干与胸甲
+  px(ctx, 22, 30, 28, 34, "#4a4e9e"); px(ctx, 22, 30, 6, 34, "#7b83e0"); px(ctx, 44, 30, 6, 34, "#2c2f6c");
+  px(ctx, 26, 36, 20, 8, "#f0c96a"); px(ctx, 29, 38, 14, 4, "#fff1c2");
+  px(ctx, 32, 44, 8, 12, "#0e1030"); px(ctx, 34, 46, 4, 8, "#ffe08a");
+  px(ctx, 28, 56, 16, 3, "#262a60");
+  // 肩甲与手臂
+  px(ctx, 8, 30, 15, 14, "#f0c96a"); px(ctx, 8, 30, 15, 4, "#fff1c2"); px(ctx, 12, 35, 4, 4, "#7fe8ff");
+  px(ctx, 49, 30, 15, 14, "#f0c96a"); px(ctx, 49, 30, 15, 4, "#fff1c2"); px(ctx, 56, 35, 4, 4, "#7fe8ff");
+  px(ctx, 6, 44, 10, 20, "#5a5fb4"); px(ctx, 56, 44, 10, 20, "#5a5fb4");
+  px(ctx, 5, 60, 12, 6, "#d9b25a"); px(ctx, 55, 60, 12, 6, "#d9b25a");
+  // 星陨长刃
+  px(ctx, 60, 10, 4, 44, "#b7c6ff"); px(ctx, 62, 8, 2, 48, "#ffffff"); px(ctx, 57, 54, 10, 3, "#f0c96a"); px(ctx, 62, 57, 3, 8, "#5a3f2a");
+  px(ctx, 56, 6, 4, 4, "#ffe08a");
+  // 星辰王冠头颅
+  px(ctx, 27, 14, 18, 16, "#6d75c8"); px(ctx, 27, 14, 18, 3, "#aab4ff");
+  px(ctx, 30, 20, 12, 5, "#101230"); px(ctx, 31, 21, 4, 3, "#ffe08a"); px(ctx, 37, 21, 4, 3, "#ffe08a");
+  px(ctx, 32, 25, 8, 2, "#1b1d47");
+  // 冠冕
+  px(ctx, 25, 9, 22, 5, "#f0c96a"); px(ctx, 27, 4, 2, 7, "#fff1c2"); px(ctx, 34, 2, 4, 9, "#fff1c2"); px(ctx, 43, 4, 2, 7, "#fff1c2");
+  px(ctx, 34, 6, 4, 4, "#8be8ff"); px(ctx, 23, 12, 4, 5, "#f0c96a"); px(ctx, 45, 12, 4, 5, "#f0c96a");
+  // 星屑
+  px(ctx, 11, 14, 2, 2, "#ffe9a6"); px(ctx, 58, 20, 2, 2, "#8be8ff"); px(ctx, 16, 68, 2, 2, "#b58cff");
+}
+
 function arrowTex(ctx: Ctx) {
   px(ctx, 1, 2, 12, 2, "#c8a06a");
   px(ctx, 12, 1, 4, 4, "#e8f0f8");
@@ -748,6 +929,41 @@ function boltTex(ctx: Ctx) {
   px(ctx, 3, 9, 6, 1, "#4fb6ff");
 }
 
+// NinjaAdventure (CC0) 角色表：16x16 帧，列 = 下/上/左/右，行 = 待机/行走/攻击/死亡。
+function createNinjaFrames(scene: Phaser.Scene, key: string, sheet: string, variant: number) {
+  const src = scene.textures.get(sheet)?.getSourceImage() as HTMLCanvasElement | undefined;
+  if (!src) return;
+  const w = 36, h = 36;
+  const colOf: Record<string, number> = { down: 0, up: 1, left: 2, right: 3 };
+  const hues = [0, 40, -30, 80, 150, 205, -75, 300];
+  const hue = hues[variant % hues.length];
+  for (const dir of DIRECTIONS) {
+    for (const frame of FRAMES) {
+      const row = frame === "idle" ? 0 : frame === "walk1" ? 1 : frame === "walk2" ? 3 : 4;
+      make(scene, `${key}_${dir}_${frame}`, w, h, (ctx) => {
+        ctx.imageSmoothingEnabled = false;
+        ctx.save();
+        ctx.translate(w / 2, h / 2 + 2);
+        if (frame === "attack") {
+          if (dir === "left") ctx.translate(-2, 0);
+          else if (dir === "right") ctx.translate(2, 0);
+          else if (dir === "up") ctx.translate(0, -2);
+          else ctx.translate(0, 2);
+        } else if (frame === "hurt") ctx.rotate(dir === "left" ? -0.06 : 0.06);
+        try { ctx.filter = `hue-rotate(${hue}deg) saturate(1.12) brightness(1.02)`; } catch { /* older canvas */ }
+        ctx.drawImage(src, colOf[dir] * 16, row * 16, 16, 16, -16, -17, 32, 32);
+        ctx.restore();
+        if (frame === "hurt") {
+          ctx.globalCompositeOperation = "source-atop";
+          ctx.fillStyle = "rgba(255,80,80,0.35)";
+          ctx.fillRect(0, 0, w, h);
+          ctx.globalCompositeOperation = "source-over";
+        }
+      });
+    }
+  }
+}
+
 function fireballTex(ctx: Ctx) {
   ellipse(ctx, 9, 9, 9, 9, "rgba(255,120,30,0.35)");
   ellipse(ctx, 9, 9, 6.5, 6.5, "#ff7a1f");
@@ -776,8 +992,14 @@ export function createSpriteTextures(scene: Phaser.Scene) {
   make(scene, "seal_off", 32, 44, (c) => sealTex(c, false));
   make(scene, "seal_on", 32, 44, (c) => sealTex(c, true));
   make(scene, "totem", 36, 48, totemTex);
+  make(scene, "star_seal_off", 32, 44, (c) => starSealTex(c, false));
+  make(scene, "star_seal_on", 32, 44, (c) => starSealTex(c, true));
+  make(scene, "star_gate", 32, 32, starGateTex);
+  make(scene, "star_door", 32, 32, starDoorTex);
   make(scene, "dot", 4, 4, dotTex);
-  PALETTES.forEach((p, i) => make(scene, `player_${i}`, 26, 32, (c) => playerTex(c, p)));
+  ["ninja_blue", "samurai_blue", "samurai_green"].forEach((sheet, i) => {
+    for (let v = 0; v < 8; v++) if (v % 3 === i) createNinjaFrames(scene, `player_${v}`, sheet, v);
+  });
   make(scene, "slime", 28, 24, slimeTex);
   make(scene, "wolf", 34, 28, wolfTex);
   make(scene, "skeleton", 28, 36, skeletonTex);
@@ -790,11 +1012,14 @@ export function createSpriteTextures(scene: Phaser.Scene) {
   make(scene, "bat", 28, 22, batTex);
   make(scene, "golem", 36, 40, golemTex);
   make(scene, "caveboss", 60, 66, cavebossTex);
+  make(scene, "comet", 40, 34, cometTex);
+  make(scene, "stararcher", 34, 40, stararcherTex);
+  make(scene, "voidpriest", 34, 40, voidpriestTex);
+  make(scene, "starlord", 72, 84, starlordTex);
   make(scene, "bolt", 12, 12, boltTex);
   make(scene, "fireball", 18, 18, fireballTex);
   make(scene, "orb", 16, 16, orbTex);
   make(scene, "arrow", 16, 6, arrowTex);
-  PALETTES.forEach((_, i) => createCharFrames(scene, `player_${i}`, 26, 32));
   createCharFrames(scene, "slime", 28, 24);
   createCharFrames(scene, "wolf", 34, 28);
   createCharFrames(scene, "skeleton", 28, 36);
@@ -807,6 +1032,10 @@ export function createSpriteTextures(scene: Phaser.Scene) {
   createCharFrames(scene, "bat", 28, 22);
   createCharFrames(scene, "golem", 36, 40);
   createCharFrames(scene, "caveboss", 60, 66);
+  createCharFrames(scene, "comet", 40, 34);
+  createCharFrames(scene, "stararcher", 34, 40);
+  createCharFrames(scene, "voidpriest", 34, 40);
+  createCharFrames(scene, "starlord", 72, 84);
 }
 
 // ---------- item icons (DOM data URLs) ----------
@@ -954,6 +1183,49 @@ export function itemIcon(itemId: string): string {
       c.strokeStyle = "#9fe8ff"; c.lineWidth = 3;
       for (let k = 0; k < 3; k++) { const a = k * Math.PI / 3; c.beginPath(); c.moveTo(9 * S - Math.cos(a) * 7 * S, 9 * S - Math.sin(a) * 7 * S); c.lineTo(9 * S + Math.cos(a) * 7 * S, 9 * S + Math.sin(a) * 7 * S); c.stroke(); }
       ellipse(c, 9 * S, 9 * S, 8, 8, "#e8fbff");
+      break;
+    }
+    case "comet_staff": {
+      for (let i = 0; i < 10; i++) r(3 + i, 16 - i, 2, 2, i % 2 ? "#c9b27a" : "#8a6a3a");
+      ellipse(c, 14 * S, 5 * S, 11, 11, "rgba(120,190,255,0.32)");
+      r(13, 1, 4, 4, "#bfe6ff"); r(11, 3, 3, 3, "#6fb7ff"); r(16, 4, 3, 3, "#8f86ff"); r(13, 6, 2, 3, "#5f7de0");
+      r(10, 1, 2, 2, "#fff3c8"); r(15, 8, 2, 2, "#ffe08a");
+      break;
+    }
+    case "starfall_blade": {
+      for (let i = 0; i < 12; i++) r(6 + i, 15 - i, 2, 2, i % 3 === 0 ? "#ffffff" : "#bfe2ff");
+      for (let i = 0; i < 9; i++) r(6 + i, 17 - i, 2, 1, "#6f8fe0");
+      r(3, 13, 7, 2, "#f0c96a"); r(5, 6, 3, 3, "#ffe08a"); r(13, 3, 3, 3, "#ffffff"); r(2, 15, 2, 4, "#6b4a2a");
+      ellipse(c, 8 * S, 9 * S, 12, 12, "rgba(160,200,255,0.22)");
+      break;
+    }
+    case "void_cloak": {
+      r(7, 2, 4, 3, "#6c5bc4"); r(5, 5, 8, 6, "#362b7a"); r(4, 11, 10, 5, "#1c164e"); r(8, 4, 2, 5, "#0c0a2a");
+      r(6, 7, 1, 8, "#8fe8ff"); r(11, 9, 2, 6, "#f0c96a"); r(8, 15, 2, 2, "#8f86ff");
+      break;
+    }
+    case "starweave_robe": {
+      r(7, 2, 4, 2, "#f0c96a"); r(5, 4, 8, 4, "#6d63c9"); r(4, 8, 10, 8, "#3d377f"); r(8, 5, 2, 11, "#f5e3a6");
+      r(3, 14, 12, 2, "#26215c"); r(5, 6, 2, 2, "#fff3c8"); r(12, 9, 2, 2, "#8fe8ff");
+      break;
+    }
+    case "meteor_core": {
+      r(6, 2, 6, 1, "#d9c27a"); r(7, 3, 2, 3, "#d9c27a"); r(10, 3, 2, 3, "#d9c27a");
+      ellipse(c, 9 * S, 11 * S, 14, 14, "rgba(255,150,60,0.3)");
+      r(7, 7, 4, 6, "#ff9b3d"); r(8, 5, 2, 3, "#ffd166"); r(6, 9, 2, 2, "#ff6b3d"); r(9, 9, 2, 2, "#fff3c8"); r(7, 12, 3, 2, "#c95b2a");
+      break;
+    }
+    case "astral_eye": {
+      r(4, 5, 10, 2, "#d9c27a"); r(3, 7, 2, 3, "#d9c27a"); r(13, 7, 2, 3, "#d9c27a");
+      ellipse(c, 9 * S, 11 * S, 14, 10, "#8fe8ff"); ellipse(c, 9 * S, 11 * S, 7, 9, "#2c2a7a");
+      ellipse(c, 9 * S, 11 * S, 3.5, 4, "#b58cff"); r(8, 9, 2, 2, "#ffffff"); r(5, 8, 2, 2, "#fff3c8");
+      break;
+    }
+    case "meteor": {
+      ellipse(c, 9 * S, 9 * S, 15, 15, "rgba(255,120,40,0.26)");
+      r(13, 2, 3, 3, "#fff3c8"); r(11, 4, 3, 3, "#ffb347"); r(9, 6, 4, 4, "#ff7a1f");
+      ellipse(c, 8 * S, 10 * S, 11, 11, "#ff7a1f"); ellipse(c, 8 * S, 10 * S, 7, 7, "#ffd166"); ellipse(c, 8 * S, 10 * S, 3, 3, "#fff7d6");
+      r(2, 14, 2, 2, "#ffd166"); r(3, 5, 2, 2, "#ff9b3d");
       break;
     }
     default: {

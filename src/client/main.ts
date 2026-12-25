@@ -7,7 +7,7 @@ import {
   QUALITY_NAMES, MAX_PLUS, affixText, enhanceCost,
 } from "../shared/items";
 import type { DerivedStats, EquipSlot, ItemInstance } from "../shared/items";
-import { MAP, MAP_W, MAP_H, TILE, T, inBossArea, SHRINE_POS_LIST, CHEST_POS, SEALS, SEAL_POS, defaultFlags, TOTEM_POS } from "../shared/map";
+import { MAP, MAP_W, MAP_H, TILE, T, inBossArea, SHRINE_POS_LIST, CHEST_POS, SEALS, SEAL_POS, STAR_SEAL_POS, defaultFlags, TOTEM_POS } from "../shared/map";
 import type { WorldFlags } from "../shared/map";
 import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./textures";
@@ -63,6 +63,8 @@ let dashReadyAt = 0;
 let flags: WorldFlags = defaultFlags();
 let bossClears: string[] = [];
 let waygates: string[] = ["village"];
+let title = "";
+let cleared = false;
 
 // ---------- helpers ----------
 function iconFor(itemId: string | null | undefined, size = 30): HTMLElement {
@@ -328,6 +330,7 @@ function showAuth(reason: string, retryLogout?: () => void) {
   clearInvites();
   party = null; firstFireball = false; fieldParty.reset(); trade = null; bridge.snapshot = snapshot = null; wasDead = false;
   marketSales = []; arenaBoard = [];
+  title = ""; cleared = false;
   $("hud").classList.add("hidden");
   $("auth").classList.remove("hidden");
   $("chatLog").innerHTML = "";
@@ -515,7 +518,7 @@ function onMessage(msg: any) {
           firstFireball = true; updateHud();
         }
         if (msg.kind === "dash") dashReadyAt = Date.now() + 1000;
-        if (msg.kind === "cast" || msg.kind === "heal" || msg.kind === "blink" || msg.kind === "chain" || msg.kind === "novaSpell") {
+        if (msg.kind === "cast" || msg.kind === "heal" || msg.kind === "blink" || msg.kind === "chain" || msg.kind === "novaSpell" || msg.kind === "meteor") {
           const inst = inventory.find((i) => i.uid === equipped.spell);
           const sp = inst ? ITEMS[inst.itemId]?.spell : null;
           if (sp) spellReadyAt = Date.now() + sp.cd * 1000;
@@ -545,6 +548,8 @@ function applySync(msg: any) {
   bossKills = Number(msg.bossKills) || 0;
   if (Array.isArray(msg.bossClears)) bossClears = msg.bossClears;
   if (Array.isArray(msg.waygates)) waygates = msg.waygates;
+  if (typeof msg.title === "string") title = msg.title;
+  if (typeof msg.cleared === "boolean") cleared = msg.cleared;
   if (msg.flags) syncFlags(msg.flags);
   if (typeof msg.arenaRating === "number") arenaRating = msg.arenaRating;
   if (typeof msg.arenaWins === "number") arenaWins = msg.arenaWins;
@@ -561,6 +566,11 @@ function applySync(msg: any) {
   else if (currentModal === "market") renderMarket();
   else if (currentModal === "social") renderSocial();
   else if (currentModal === "bounty") renderBounty();
+  else if (currentModal === "ending") renderEnding();
+  if (cleared && username && !localStorage.getItem(`ending:${username}`)) {
+    localStorage.setItem(`ending:${username}`, "1");
+    openModal("ending");
+  }
 }
 
 // ---------- HUD ----------
@@ -598,7 +608,7 @@ function updateHud() {
   const spInst = inventory.find((i) => i.uid === equipped.spell);
   setHudText("spellName", spInst ? itemName(spInst.itemId) : "未装备法术");
 
-  const BOSS_TYPES = ["boss", "mireboss", "caveboss"];
+  const BOSS_TYPES = ["boss", "mireboss", "caveboss", "starlord"];
   const boss = (snapshot?.enemies || []).find((e: any) => !e.dead && BOSS_TYPES.includes(e.type) && !!me && inBossArea(e.type, me.x, me.y));
   $("hud").classList.toggle("with-boss", !!boss);
   const bossBar = $("bossBar");
@@ -628,7 +638,10 @@ function updateHud() {
   else if (!bossClears.includes("mireboss")) hint = "目标：进入腐沼南部的荆棘门，击败“腐沼领主·格鲁姆”。";
   else if (!(flags.seal1 && flags.seal2 && flags.seal3)) hint = "目标：从古树秘境东侧进入龙眠洞窟，按 E 点亮三座符文石柱。";
   else if (!bossClears.includes("caveboss")) hint = "目标：穿过符文门，在龙眠洞窟深处击败“地脉守卫·泰坦”。";
-  else hint = "主线完成！可挑战竞技场、拍卖行，或刷装备尝试不同构筑。";
+  else if (!flags.starGate) hint = "目标：穿过龙眠洞窟北侧新开启的星门。";
+  else if (!(flags.starA && flags.starB && flags.starC)) hint = "目标：沿星桥进入观星台，按 E 点亮三枚星盘机关。";
+  else if (!bossClears.includes("starlord")) hint = "目标：穿过星盘结界，在天宫核心击败“星陨守望·阿斯特拉”。";
+  else hint = "主线通关！你已成为星陨守望者。可继续挑战竞技场、拍卖行与隐藏宝箱。";
   fieldParty.guide(step, brief);
   if (touchLayout.matches) hint = hint.replace("按 E", "点「交互」").replace("（Q / 右键）", "（点「施法」）");
   if ($("questHint").textContent !== hint) $("questHint").textContent = hint;
@@ -641,6 +654,7 @@ const MINI_COLORS: Record<number, string> = {
   [T.Grass]: "#2c5a3c", [T.Dirt]: "#7a5c3e", [T.Stone]: "#5d6470", [T.Water]: "#2b5d8a",
   [T.Tree]: "#17331f", [T.Wall]: "#24272e", [T.Vine]: "#3f8f4f", [T.Crack]: "#5d6470",
   [T.Sand]: "#b99b5f", [T.Flower]: "#3d7349", [T.Thorn]: "#1f4a2c", [T.RuneGate]: "#3f6fa8",
+  [T.Void]: "#090c22", [T.StarFloor]: "#8e8bb7", [T.StarGate]: "#c49bff", [T.StarDoor]: "#f0c96a", [T.StarSeal]: "#ffe9a6",
 };
 
 let mapGround: HTMLCanvasElement | undefined;
@@ -654,7 +668,7 @@ function drawMinimap() {
   if (!ctx) return;
   const s = cv.width / MAP_W;
   ctx.imageSmoothingEnabled = false;
-  const key = [cv.width, cv.height, +flags.vines, +flags.boulder, +flags.mireGate, +flags.caveGate].join(":");
+  const key = [cv.width, cv.height, +flags.vines, +flags.boulder, +flags.mireGate, +flags.caveGate, +flags.starGate, +flags.starCore, +flags.starA, +flags.starB, +flags.starC].join(":");
   if (!mapGround || mapGroundKey !== key) {
     mapGround = document.createElement("canvas");
     mapGround.width = cv.width; mapGround.height = cv.height;
@@ -666,6 +680,8 @@ function drawMinimap() {
         if (t === T.Crack && flags.boulder) t = T.Stone;
         if (t === T.Thorn && flags.mireGate) t = T.Grass;
         if (t === T.RuneGate && flags.caveGate) t = T.Stone;
+        if (t === T.StarGate && flags.starGate) t = T.StarFloor;
+        if (t === T.StarDoor && flags.starCore) t = T.StarFloor;
         base.fillStyle = MINI_COLORS[t] ?? "#2c5a3c";
         base.fillRect(Math.floor(tx * s), Math.floor(ty * s), Math.ceil(s), Math.ceil(s));
       }
@@ -687,6 +703,7 @@ function drawMinimap() {
   SEALS.forEach((s, i) => {
     dot(SEAL_POS[i].x, SEAL_POS[i].y, flags[s.id] ? "#8fe9ff" : "#586b82", 2);
   });
+  for (const s of STAR_SEAL_POS) dot(s.x, s.y, flags[s.id] ? "#ffe08a" : "#6c6790", 3);
   dot(TOTEM_POS.x, TOTEM_POS.y, flags.mireGate ? "#b07cff" : "#d8b4fe", 2);
   // 敌人
   for (const e of snapshot?.enemies || []) {
@@ -790,7 +807,7 @@ function openModal(kind: string) {
   if (fieldPanel) setFieldPanel(null);
   const modal = $("modal");
   modal.classList.remove("hidden");
-  const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明" };
+  const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明", ending: "通关纪念" };
   $("modalTitle").textContent = titles[kind] || "";
   refreshEnabled();
   if (kind === "inventory") {
@@ -803,6 +820,7 @@ function openModal(kind: string) {
   else if (kind === "bounty") renderBounty();
   else if (kind === "travel") renderTravel();
   else if (kind === "help") renderHelp();
+  else if (kind === "ending") renderEnding();
 }
 
 function closeModal() {
@@ -1303,7 +1321,8 @@ function renderHelp() {
       <li>穿过遗迹通道，在竞技场南侧的遗迹大厅击败 <b>遗迹守卫·摩洛克</b>，获得 <b>炎心法杖、骑士板甲、狂战之戒</b>。</li>
       <li><b>腐沼湿地</b>：沿村南林道直行到湿地入口，按 E 转动 <b>腐沼图腾</b> 退去南部荆棘；南半部有 <b>腐沼宝箱</b> 与首领 <b>腐沼领主·格鲁姆</b>（首杀奖励寒霜法杖、秘法长袍、霜爆）。</li>
       <li><b>龙眠洞窟</b>：从古树秘境东侧的石路进入，点亮三座 <b>符文石柱</b> 开启符文门；南半部有龙眠宝箱与首领 <b>地脉守卫·泰坦</b>（首杀奖励连锁闪电、龙鳞甲、饮血者）。</li>
-      <li>三处首领都有 <b>首杀奖励</b>，重复击杀也有金币与随机精良装备；每个新区域入口附近都有可点亮的 <b>神龛</b>。</li>
+      <li><b>星陨天宫</b>：击败地脉守卫后，龙眠洞窟北侧的 <b>星门</b> 解封。穿过星桥抵达观星台，按 E 点亮三枚 <b>星盘机关</b> 打开核心结界，在天宫核心挑战最终首领 <b>星陨守望·阿斯特拉</b>（陨星落点、星柱冲击与星辉弹幕）。首杀奖励星陨之刃、星织法袍、星界之眼、陨星术，并解锁称号 <b>星陨守望者</b>；观星台深处还藏有星陨宝箱。</li>
+      <li>各首领都有 <b>首杀奖励</b>，重复击杀也有金币与随机精良装备；每个新区域入口附近都有可点亮的 <b>神龛</b>与传送。</li>
       <li>装备可随时在背包切换，4 个槽位：武器、护甲、饰品、法术。</li>
     </ul>
     <h3>社交</h3>
@@ -1317,4 +1336,36 @@ function renderHelp() {
   </div>`;
   bindComfort($("comfortPanel"));
   $("motionDiagToggle").onclick = () => { motionDiag.set(!motionDiag.enabled); renderHelp(); };
+}
+
+function renderEnding() {
+  if (currentModal !== "ending") return;
+  const body = $("modalBody");
+  body.innerHTML = "";
+  const card = el("div", "ending");
+  card.appendChild(el("div", "ending-crest", "✦"));
+  card.appendChild(el("div", "ending-kicker", "主线通关 · 星陨天宫"));
+  card.appendChild(el("h2", "ending-title", "星陨守望者"));
+  card.appendChild(el("p", "ending-lead", "你点亮三枚星盘，穿过星盘结界，在观星台之巅击败了星陨守望·阿斯特拉。陨星之潮退去，边境的夜空重新亮起。"));
+  if (title && title !== "星陨守望者") card.appendChild(el("p", "ending-sub", `获得称号：${title}`));
+  const grid = el("div", "ending-stats");
+  const stat = (label: string, value: string, accent = "") => {
+    const item = el("div", `ending-stat${accent ? " " + accent : ""}`);
+    item.appendChild(el("span", "ending-stat-label", label));
+    item.appendChild(el("strong", "", value));
+    grid.appendChild(item);
+  };
+  stat("当前称号", title || "星陨守望者", "gold");
+  stat("击败首领", `${bossClears.length} / 4`);
+  stat("竞技积分", String(arenaRating));
+  stat("金币", String(gold));
+  card.appendChild(grid);
+  card.appendChild(el("p", "ending-note", "冒险仍在继续：星陨宝箱、竞技场排行、拍卖行与随机词条装备都还在等你。"));
+  const row = el("div", "ending-actions");
+  const btn = el("button", "btn primary", "继续冒险") as HTMLButtonElement;
+  btn.id = "endingContinue";
+  btn.onclick = () => { closeModal(); refreshEnabled(); };
+  row.appendChild(btn);
+  card.appendChild(row);
+  body.appendChild(card);
 }

@@ -6,7 +6,8 @@ import { neutral, mask, TICK_MS, MOVE_LEASE_MS, STILL_MS, SAVE_MS, WATCHDOG_MS }
 import {
   MAP, MAP_W, MAP_H, TILE, T, SPAWN_POS, SHRINE_POS, CHEST_POS, ENEMY_SPAWNS,
   VINE_TILES, CRACK_TILE, canStand, isSolidAt, tileAt, inVillage, inArena, inBossRoom, inBossArea,
-  SHRINES, SHRINE_POS_LIST, SEALS, SEAL_POS, TOTEM_POS, MIRE_GATE, CAVE_GATE, WorldFlags,
+  SHRINES, SHRINE_POS_LIST, SEALS, SEAL_POS, STAR_SEALS, STAR_SEAL_POS, STAR_GATE_TILE, STAR_DOOR_ROW,
+  TOTEM_POS, MIRE_GATE, CAVE_GATE, WorldFlags,
   type EnemyType, type Affix,
 } from "../shared/map";
 import {
@@ -63,6 +64,8 @@ interface PlayerData {
   arenaRating: number;
   arenaWins: number;
   arenaLosses: number;
+  title?: string;
+  cleared?: boolean;
 }
 
 interface P extends PlayerData {
@@ -107,7 +110,7 @@ interface EnemyDef {
   ranged?: boolean;
   projectile?: Projectile["kind"];
   isBoss?: boolean;
-  kit?: "moloch" | "mire" | "cave";
+  kit?: "moloch" | "mire" | "cave" | "star";
   summonType?: EnemyType;
 }
 
@@ -124,6 +127,10 @@ const ENEMY_DEFS: Record<string, EnemyDef> = {
   bat: { name: "洞穴蝠", maxHp: 62, speed: 168, dmg: 11, range: 30, cd: 1.0, aggro: 240, leash: 320, respawn: 15, gold: [6, 10], radius: 11, summonType: "bat" },
   golem: { name: "符文魔像", maxHp: 150, speed: 62, dmg: 19, range: 40, cd: 1.8, aggro: 230, leash: 300, respawn: 28, gold: [14, 20], radius: 16, summonType: "golem" },
   caveboss: { name: "地脉守卫·泰坦", maxHp: 1450, speed: 82, dmg: 24, range: 66, cd: 1.65, aggro: 440, leash: 450, respawn: 300, gold: [80, 110], radius: 28, isBoss: true, kit: "cave", summonType: "golem" },
+  comet: { name: "星陨兽", maxHp: 120, speed: 104, dmg: 16, range: 54, cd: 1.3, aggro: 270, leash: 300, respawn: 24, gold: [13, 20], radius: 14, summonType: "comet" },
+  stararcher: { name: "星辉弓灵", maxHp: 96, speed: 70, dmg: 15, range: 250, cd: 1.65, aggro: 300, leash: 340, respawn: 24, gold: [13, 20], radius: 13, ranged: true, projectile: "arrow", summonType: "stararcher" },
+  voidpriest: { name: "虚空祭司", maxHp: 132, speed: 64, dmg: 14, range: 260, cd: 1.8, aggro: 300, leash: 340, respawn: 26, gold: [14, 22], radius: 14, ranged: true, projectile: "bolt", summonType: "voidpriest" },
+  starlord: { name: "星陨守望·阿斯特拉", maxHp: 2200, speed: 88, dmg: 28, range: 72, cd: 1.5, aggro: 520, leash: 500, respawn: 420, gold: [140, 180], radius: 30, isBoss: true, kit: "star", summonType: "comet" },
 };
 
 const AFFIX_NAMES: Record<Affix, string> = { berserk: "狂暴", shield: "壁垒", summoner: "唤群" };
@@ -132,10 +139,14 @@ const BOSS_KITS: Record<string, { phases: [string, string]; adds: [EnemyType, En
   moloch: { phases: ["熔火核心", "终焉姿态"], adds: ["skeleton", "skeleton"] },
   mire: { phases: ["毒沼沸腾", "万蟾朝宗"], adds: ["miretoad", "wisp"] },
   cave: { phases: ["大地震颤", "地脉崩裂"], adds: ["bat", "golem"] },
+  star: { phases: ["星轨轮转", "陨星天倾"], adds: ["comet", "stararcher"] },
 };
 
 function defaultFlags(): WorldFlags {
-  return { vines: false, boulder: false, mireGate: false, seal1: false, seal2: false, seal3: false, caveGate: false };
+  return {
+    vines: false, boulder: false, mireGate: false, seal1: false, seal2: false, seal3: false, caveGate: false,
+    starGate: false, starA: false, starB: false, starC: false, starCore: false,
+  };
 }
 
 function enemyLabel(e: { type: string; affix: Affix | null; summonedBy?: string | null }) {
@@ -211,7 +222,7 @@ interface Projectile {
 interface Telegraph {
   id: number;
   enemyId: string;
-  skill: "slam" | "breath";
+  skill: "slam" | "breath" | "meteor" | "pillar";
   x: number;
   y: number;
   radius: number;
@@ -316,6 +327,7 @@ export class World extends DurableObject {
         this.flags = {
           vines: !!f.vines, boulder: !!f.boulder, mireGate: !!f.mireGate,
           seal1: !!f.seal1, seal2: !!f.seal2, seal3: !!f.seal3, caveGate: !!f.caveGate,
+          starGate: !!f.starGate, starA: !!f.starA, starB: !!f.starB, starC: !!f.starC, starCore: !!f.starCore,
         };
       }
     } catch (e) {
@@ -905,6 +917,8 @@ export class World extends DurableObject {
     data.arenaRating = Number.isFinite(rating) ? Math.max(0, Math.floor(rating)) : 1000;
     data.arenaWins = Math.max(0, Math.floor(Number(data.arenaWins) || 0));
     data.arenaLosses = Math.max(0, Math.floor(Number(data.arenaLosses) || 0));
+    data.title = typeof data.title === "string" ? data.title : "";
+    data.cleared = !!data.cleared;
     const b = data.bounty as any;
     if (!b || typeof b.type !== "string" || !Number.isFinite(Number(b.need)) || !Number.isFinite(Number(b.gold))) {
       data.bounty = makeBounty(Number(b?.index) || 0);
@@ -950,6 +964,7 @@ export class World extends DurableObject {
         bossClears: p.bossClears, waygates: p.waygates, bounty: p.bounty,
         firstFireball: !!p.firstFireball, economyMark: p.economyMark, combat: this.combatSave(p, Date.now()),
         arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
+        title: p.title ?? "", cleared: !!p.cleared,
     } satisfies PlayerData);
   }
 
@@ -1023,6 +1038,7 @@ export class World extends DurableObject {
       firstFireball: !!p.firstFireball, checkpoint: p.checkpoint, bossKills: p.bossKills, bounty: p.bounty, party: this.partyViewForPlayer(p),
       bossClears: p.bossClears, waygates: p.waygates,
       arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
+      title: p.title ?? "", cleared: !!p.cleared,
     };
   }
 
@@ -1440,9 +1456,9 @@ export class World extends DurableObject {
         if (p.dead || inVillage(p.x, p.y)) continue;
         const dx = p.x - tg.x, dy = p.y - tg.y;
         const d = Math.hypot(dx, dy);
-        const inside = tg.skill === "slam"
-          ? d <= tg.radius + 6
-          : d <= tg.radius + 8 && (d < 14 || Math.abs(this.normAngle(Math.atan2(dy, dx) - tg.aim)) <= tg.arc / 2);
+        const inside = tg.skill === "breath"
+          ? d <= tg.radius + 8 && (d < 14 || Math.abs(this.normAngle(Math.atan2(dy, dx) - tg.aim)) <= tg.arc / 2)
+          : d <= tg.radius + 6;
         if (inside) this.hurtPlayer(p, tg.dmg, undefined, { pvp: false });
       }
     }
@@ -1516,17 +1532,39 @@ export class World extends DurableObject {
     }
     if (!acted && now >= e.nextSlamAt) {
       if (d <= 300) {
-        this.startTelegraph(e, "slam", target.x, target.y, e.phase === 3 ? 98 : 86, 0, 0, e.dmg, now, 900);
+        if (def.kit === "star") {
+          // 陨石雨：落点中心 + 环形爆点依次坠落
+          const count = e.phase === 3 ? 5 : 3;
+          for (let i = 0; i < count; i++) {
+            const a = (Math.PI * 2 * i) / Math.max(1, count - 1) + now * 0.0007;
+            const ox = i === 0 ? 0 : Math.cos(a) * (count === 3 ? 92 : 86);
+            const oy = i === 0 ? 0 : Math.sin(a) * (count === 3 ? 92 : 86);
+            this.startTelegraph(e, "meteor", target.x + ox, target.y + oy, count === 5 ? 76 : 68, 0, 0, Math.round(e.dmg * 0.85), now + i * 150, 900 + i * 150);
+          }
+        } else {
+          this.startTelegraph(e, "slam", target.x, target.y, e.phase === 3 ? 98 : 86, 0, 0, e.dmg, now, 900);
+        }
         e.nextSlamAt = now + (e.phase === 3 ? 4700 : 5400);
-        e.castUntil = now + 950;
+        e.castUntil = now + (def.kit === "star" ? (e.phase === 3 ? 1650 : 1300) : 950);
         acted = true;
       } else e.nextSlamAt = now + 700;
     }
     if (!acted && e.phase >= 2 && now >= e.nextBreathAt) {
       if (d <= 230) {
-        this.startTelegraph(e, "breath", e.x, e.y, 175, 1.15, ang, Math.round(e.dmg * 0.8), now, 1050);
-        e.nextBreathAt = now + (e.phase === 3 ? 5000 : 6200);
-        e.castUntil = now + 1100;
+        if (def.kit === "star") {
+          // 星光柱：先锁定目标脚下，三阶段再追加一发侧向光柱
+          this.startTelegraph(e, "pillar", target.x, target.y, e.phase === 3 ? 62 : 54, 0, 0, Math.round(e.dmg * 0.95), now, 980);
+          if (e.phase === 3) {
+            const bx = target.x + Math.cos(ang + 1.2) * 74, by = target.y + Math.sin(ang + 1.2) * 74;
+            this.startTelegraph(e, "pillar", bx, by, 62, 0, 0, Math.round(e.dmg * 0.95), now + 160, 1140);
+          }
+          e.nextBreathAt = now + (e.phase === 3 ? 4600 : 5800);
+          e.castUntil = now + (e.phase === 3 ? 1200 : 1040);
+        } else {
+          this.startTelegraph(e, "breath", e.x, e.y, 175, 1.15, ang, Math.round(e.dmg * 0.8), now, 1050);
+          e.nextBreathAt = now + (e.phase === 3 ? 5000 : 6200);
+          e.castUntil = now + 1100;
+        }
         acted = true;
       } else e.nextBreathAt = now + 700;
     }
@@ -1789,7 +1827,10 @@ export class World extends DurableObject {
           if (ITEMS[item.itemId]?.slot === "spell" && p.inventory.some(i => i.itemId === item.itemId)) p.gold += 50;
           else p.inventory.push(item);
         }
-        if (c.firstBoss && !p.bossClears.includes(c.firstBoss)) { p.bossClears.push(c.firstBoss); p.bossKills++; }
+        if (c.firstBoss && !p.bossClears.includes(c.firstBoss)) {
+          p.bossClears.push(c.firstBoss); p.bossKills++;
+          if (c.firstBoss === "starlord") { p.title = "星陨守望者"; p.cleared = true; }
+        }
         if (c.bountyIndex !== undefined && p.bounty?.index === c.bountyIndex && p.bounty.have < p.bounty.need) p.bounty.have++;
       }
       // Atomic with ALL online/offline player changes. If the journal was
@@ -1801,7 +1842,9 @@ export class World extends DurableObject {
 
   private announceKill(plan: KillPlan, now: number, deferred: boolean) {
     const e = this.enemies.find(e => e.id === plan.enemy);
+    const killedType = e?.type;
     if (e) this.finishEnemyDeath(e, now);
+    if (killedType === "caveboss") this.openStarGate();
     for (const { name } of plan.credits) {
       const p = this.players.get(name);
       if (p) { this.sendSync(p); if (deferred) this.toast(name, "击杀奖励已补发，请查看背包和金币"); }
@@ -1911,6 +1954,7 @@ export class World extends DurableObject {
         boss: { name: "遗迹守卫", items: ["ember_staff", "iron_armor", "berserker_ring"], gold: 200 },
         mireboss: { name: "腐沼领主", items: ["frost_wand", "mana_robe", "frost_nova"], gold: 240 },
         caveboss: { name: "地脉守卫", items: ["chain_lightning", "dragon_scale", "blood_reaper"], gold: 320 },
+        starlord: { name: "星陨守望", items: ["starfall_blade", "starweave_robe", "astral_eye", "meteor"], gold: 500 },
       };
       const r = rewards[bossType] ?? rewards.boss;
       notices.push([p.name, `首杀奖励：${r.name}的宝藏！`]);
@@ -1921,6 +1965,7 @@ export class World extends DurableObject {
         boss: { name: "遗迹守卫", gold: 80 },
         mireboss: { name: "腐沼领主", gold: 100 },
         caveboss: { name: "地脉守卫", gold: 120 },
+        starlord: { name: "星陨守望", gold: 200 },
       };
       const rr = repeat[bossType] ?? repeat.boss;
       this.giveGold(notices, p, rr.gold, `再次击败${rr.name} +${rr.gold} 金币`);
@@ -1956,6 +2001,15 @@ export class World extends DurableObject {
       console.error("persistFlags failed", errMsg(e));
       this.toast(by, "世界进度未能保存，请稍后再试"); return false;
     }
+  }
+
+  private openStarGate() {
+    if (this.flags.starGate) return;
+    if (!this.persistFlags({ ...this.flags, starGate: true }, "")) return;
+    const x = (STAR_GATE_TILE.tx + 0.5) * TILE, y = (STAR_GATE_TILE.ty + 0.5) * TILE;
+    this.pushFlags();
+    this.broadcast({ t: "fx", kind: "gate", gate: "starGate", x, y });
+    this.broadcastToast("地脉守卫倒下，龙眠洞窟尽头的星门缓缓开启！");
   }
 
   private pushFlags() {
@@ -2145,6 +2199,18 @@ export class World extends DurableObject {
         if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);
       }
       this.broadcast({ t: "fx", kind: "novaSpell", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, radius });
+    } else if (sp.type === "meteor") {
+      const dist = Math.min(sp.range ?? 360, 380);
+      const tx = p.x + Math.cos(p.aim) * dist, ty = p.y + Math.sin(p.aim) * dist;
+      const radius = sp.radius ?? 110;
+      for (const e of [...this.enemies]) {
+        if (e.dead) continue;
+        if (Math.hypot(e.x - tx, e.y - ty) > radius + e.radius * 0.5) continue;
+        const crit = Math.random() < p.stats.crit;
+        this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy");
+        if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);
+      }
+      this.broadcast({ t: "fx", kind: "meteor", ...(aid ? { aid, at: now } : {}), user: p.name, x: tx, y: ty, radius });
     }
     if (p.nextSpell > now) this.combatEdge(p, now);
   }
@@ -2222,6 +2288,29 @@ export class World extends DurableObject {
         this.broadcastToast("三座符文石柱同时亮起，地脉之门缓缓开启！");
       } else {
         this.toast(p.name, `符文石柱亮起（${count}/3）`);
+      }
+      return;
+    }
+    // 观星台星盘机关：三枚全部点亮后开启天宫核心结界
+    for (const s of STAR_SEAL_POS) {
+      if (this.flags[s.id as keyof WorldFlags] === true) continue;
+      if (Math.hypot(s.x - p.x, s.y - p.y) > 58) continue;
+      const next = { ...this.flags };
+      if (s.id === "starA") next.starA = true;
+      else if (s.id === "starB") next.starB = true;
+      else if (s.id === "starC") next.starC = true;
+      next.starCore = next.starA && next.starB && next.starC;
+      if (!this.persistFlags(next, p.name)) return;
+      const count = Number(next.starA) + Number(next.starB) + Number(next.starC);
+      this.broadcast({ t: "fx", kind: "starSeal", user: p.name, x: s.x, y: s.y, count });
+      this.pushFlags();
+      if (next.starCore) {
+        const gx = ((STAR_DOOR_ROW.x0 + STAR_DOOR_ROW.x1 + 1) / 2) * TILE;
+        const gy = (STAR_DOOR_ROW.ty + 0.5) * TILE;
+        this.broadcast({ t: "fx", kind: "gate", gate: "starCore", x: gx, y: gy });
+        this.broadcastToast("三枚星盘同时共鸣，天宫核心的结界消散了！");
+      } else {
+        this.toast(p.name, `星盘机关亮起（${count}/3）`);
       }
       return;
     }

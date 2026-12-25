@@ -2,6 +2,7 @@ import Phaser from "phaser";
 import {
   MAP, MAP_W, MAP_H, TILE, T, CHEST_POS, VINE_TILES, CRACK_TILE, ARENA,
   SHRINE_POS_LIST, SEALS, SEAL_POS, TOTEM_POS, MIRE_GATE, CAVE_GATE,
+  STAR_GATE_TILE, STAR_DOOR_ROW, STAR_SEAL_POS,
   WorldFlags, defaultFlags, canStand,
 } from "../shared/map";
 import { ITEMS } from "../shared/items";
@@ -106,9 +107,11 @@ export const ENEMY_NAMES: Record<string, string> = {
   slime: "森林史莱姆", skeleton: "遗迹骷髅兵", troll: "森林巨魔", boss: "遗迹守卫·摩洛克",
   wolf: "森林狼", archer: "遗迹弓手", miretoad: "沼泽蟾蜍", wisp: "磷火", mireboss: "腐沼领主·格鲁姆",
   bat: "洞穴蝠", golem: "符文魔像", caveboss: "地脉守卫·泰坦",
+  comet: "星陨精魄", stararcher: "星穹弓手", voidpriest: "虚空祭司", starlord: "星陨守望·阿斯特拉",
 };
 const DEATH_COLORS: Record<string, number> = {
   slime: 0x7dffb2, skeleton: 0xe6e0cf, troll: 0x8aff9b, wolf: 0xaab4c0, archer: 0xc49bff,
+  comet: 0x9fe8ff, stararcher: 0xffe08a, voidpriest: 0xc49bff, starlord: 0xffd166,
 };
 
 function enemyDisplayName(e: any): string {
@@ -148,6 +151,9 @@ export class GameScene extends Phaser.Scene {
   private boulderSprite?: Phaser.GameObjects.Image;
   private gateSprites: Phaser.GameObjects.Image[] = [];
   private sealSprites: Phaser.GameObjects.Image[] = [];
+  private starSealSprites: Phaser.GameObjects.Image[] = [];
+  private starDoorSprites: Phaser.GameObjects.Image[] = [];
+  private starGateSprites: Phaser.GameObjects.Image[] = [];
   private totemSprite?: Phaser.GameObjects.Image;
   private local?: PlayerView;
   private telegraphs = new Map<number, TelegraphView>();
@@ -265,6 +271,11 @@ export class GameScene extends Phaser.Scene {
     super("game");
   }
 
+  preload() {
+    // NinjaAdventure（CC0）角色表
+    for (const k of ["ninja_blue", "samurai_blue", "samurai_green"]) this.load.image(k, `assets/ninja/${k}.png`);
+  }
+
   private onKeyDown = (e: KeyboardEvent) => {
     if (!bridge.enabled) return;
     const t = e.target as HTMLElement | null;
@@ -298,6 +309,9 @@ export class GameScene extends Phaser.Scene {
     this.vineSprites = [];
     this.gateSprites = [];
     this.sealSprites = [];
+    this.starSealSprites = [];
+    this.starDoorSprites = [];
+    this.starGateSprites = [];
     this.totemSprite = undefined;
     this.telegraphs.clear();
     this.openedSeen = new Set();
@@ -393,6 +407,8 @@ export class GameScene extends Phaser.Scene {
         else if (t === T.Sand) key = `t_sand_${v}`;
         else if (t === T.Water) key = `t_water_${v}`;
         else if (t === T.Wall) key = `t_wall_${v}`;
+        else if (t === T.Void) key = `t_void_${v}`;
+        else if (t === T.StarFloor || t === T.StarGate || t === T.StarDoor || t === T.StarSeal) key = `t_star_${v}`;
         ctx.drawImage(img(key), tx * TILE, ty * TILE);
         if (t === T.Flower) {
           for (let i = 0; i < 5; i++) {
@@ -406,6 +422,41 @@ export class GameScene extends Phaser.Scene {
             ctx.fillStyle = "#fff4c2";
             ctx.fillRect(fx + 1, fy, 1, 1);
           }
+        }
+        if (t === T.StarFloor || t === T.StarSeal) {
+          const r = (tx * 37 + ty * 53) % 11;
+          if (r < 4) {
+            const gx = tx * TILE + 6 + ((tx * 7 + ty * 3) % 18), gy = ty * TILE + 6 + ((tx * 5 + ty * 11) % 18);
+            ctx.fillStyle = r < 2 ? "rgba(255,238,170,0.75)" : "rgba(160,225,255,0.7)";
+            ctx.fillRect(gx, gy, 2, 2);
+            ctx.fillStyle = "rgba(255,255,255,0.5)";
+            ctx.fillRect(gx, gy - 3, 1, 7);
+            ctx.fillRect(gx - 3, gy, 7, 1);
+          }
+        }
+        if (t === T.StarGate) {
+          const cx = tx * TILE + 16, cy = ty * TILE + 16;
+          const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 22);
+          grad.addColorStop(0, "rgba(255,247,210,0.95)");
+          grad.addColorStop(0.35, "rgba(170,170,255,0.85)");
+          grad.addColorStop(0.7, "rgba(95,90,220,0.6)");
+          grad.addColorStop(1, "rgba(30,25,90,0.15)");
+          ctx.fillStyle = grad;
+          ctx.fillRect(tx * TILE, ty * TILE, TILE, TILE);
+          ctx.fillStyle = "rgba(255,255,255,0.8)";
+          ctx.fillRect(cx - 1 + ((tx + ty) % 3) * 4, cy - 4 + ((tx * 3 + ty) % 3) * 3, 2, 2);
+        }
+        if (t === T.StarSeal) {
+          ctx.strokeStyle = "rgba(255,227,150,0.55)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(tx * TILE + 16, ty * TILE + 16, 13, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = "rgba(143,220,255,0.4)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(tx * TILE + 16, ty * TILE + 16, 9, 0, Math.PI * 2);
+          ctx.stroke();
         }
       }
     }
@@ -472,6 +523,19 @@ export class GameScene extends Phaser.Scene {
       const img = this.add.image(c.x, c.y + 6, "chest").setOrigin(0.5, 0.85).setDepth(c.y + 6);
       this.chestSprites.set(c.id, img);
     }
+    // 星陨天宫：星门、核心结界与观星台星盘
+    for (let tx = STAR_GATE_TILE.tx - 1; tx <= STAR_GATE_TILE.tx + 1; tx++) {
+      const x = tx * TILE + 16, y = STAR_GATE_TILE.ty * TILE + 16;
+      this.starGateSprites.push(this.add.image(x, y, "star_gate").setDepth(STAR_GATE_TILE.ty * TILE + 26));
+    }
+    for (let tx = STAR_DOOR_ROW.x0; tx <= STAR_DOOR_ROW.x1; tx++) {
+      const x = tx * TILE + 16, y = STAR_DOOR_ROW.ty * TILE + 16;
+      this.starDoorSprites.push(this.add.image(x, y, "star_door").setDepth(STAR_DOOR_ROW.ty * TILE + 26));
+    }
+    for (const s of STAR_SEAL_POS) {
+      this.starSealSprites.push(this.add.image(s.x, s.y + 4, "star_seal_off").setOrigin(0.5, 0.82).setDepth(s.y + 4));
+      this.add.ellipse(s.x, s.y + 4, 44, 16, 0xffe08a, 0.1).setDepth(s.y - 1);
+    }
     // 区域名
     const label = (text: string, x: number, y: number, size = 22) =>
       this.add.text(x, y, text, {
@@ -486,6 +550,9 @@ export class GameScene extends Phaser.Scene {
     label("腐沼湿地", 11.5 * TILE, 40.3 * TILE, 20);
     label("龙眠洞窟", 36 * TILE, 41.4 * TILE, 20);
     label("地脉祭坛", 36 * TILE, 44.6 * TILE, 15);
+    label("星轨回廊", 36 * TILE, 56.1 * TILE, 18);
+    label("观星台", 36 * TILE, 62.1 * TILE, 20);
+    label("星陨天宫", 36 * TILE, 68.3 * TILE, 22);
   }
 
   // ---------- state from network ----------
@@ -534,6 +601,12 @@ export class GameScene extends Phaser.Scene {
       if (bridge.flags.mireGate) this.totemSprite.setTint(0x9fe8ff);
       else this.totemSprite.clearTint();
     }
+    for (const sp of this.starGateSprites) sp.setVisible(!bridge.flags.starGate);
+    for (const sp of this.starDoorSprites) sp.setVisible(!bridge.flags.starCore);
+    STAR_SEAL_POS.forEach((s, i) => {
+      const sp = this.starSealSprites[i];
+      if (sp) sp.setTexture(bridge.flags[s.id] ? "star_seal_on" : "star_seal_off");
+    });
   }
 
   applySnapshot(s: any) {
@@ -764,7 +837,7 @@ export class GameScene extends Phaser.Scene {
   }
   playFx(m: any) {
     const localName = bridge.localName;
-    const kind = m.kind === "swing" ? "attack" : ["cast","heal","blink","chain","novaSpell"].includes(m.kind) ? "cast" : null;
+    const kind = m.kind === "swing" ? "attack" : ["cast","heal","blink","chain","novaSpell","meteor"].includes(m.kind) ? "cast" : null;
     const started = kind && m.user === localName ? this.actions.confirm(m.aid,kind) : undefined;
     const predicted = started !== undefined;
     if (predicted && Number.isFinite(m.at)) {
@@ -940,7 +1013,8 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "gate": {
-          const col = m.gate === "vines" ? 0xff9b3d : m.gate === "mireGate" ? 0x8fe36b : 0x8fdcff;
+          const col = m.gate === "vines" ? 0xff9b3d : m.gate === "mireGate" ? 0x8fe36b
+            : m.gate === "starGate" || m.gate === "starCore" ? 0xffe08a : 0x8fdcff;
           this.burst(m.x, m.y, col, 34, 220);
           this.burst(m.x, m.y, 0xffe08a, 14, 120);
           this.screenShake(260, 0.01);
@@ -1011,6 +1085,38 @@ export class GameScene extends Phaser.Scene {
           this.tweens.add({ targets: g, scale: targetScale, alpha: 0, duration: 360, ease: "Cubic.easeOut", onComplete: () => g.destroy() });
           this.burst(m.x, m.y - 8, 0xaee9ff, 16, 120);
           sfx.play("nova");
+          break;
+        }
+        case "meteor": {
+          const radius = Number(m.radius) || 110;
+          const g = this.add.graphics({ x: m.x, y: m.y }).setDepth(4460);
+          g.fillStyle(0xffb347, 0.2);
+          g.fillCircle(0, 0, radius * 0.7);
+          g.lineStyle(5, 0xffe08a, 0.95);
+          g.strokeCircle(0, 0, radius * 0.42);
+          g.lineStyle(2, 0xffffff, 0.85);
+          g.strokeCircle(0, 0, radius * 0.25);
+          this.tweens.add({ targets: g, scale: 2.2, alpha: 0, duration: 420, ease: "Cubic.easeOut", onComplete: () => g.destroy() });
+          // 坠星轨迹
+          const trail = this.add.graphics().setDepth(4455);
+          trail.lineStyle(5, 0xffd166, 0.8);
+          trail.lineBetween(m.x + 70, m.y - 130, m.x + 8, m.y - 12);
+          trail.lineStyle(2, 0xfff7dc, 0.95);
+          trail.lineBetween(m.x + 70, m.y - 130, m.x + 8, m.y - 12);
+          this.tweens.add({ targets: trail, alpha: 0, duration: 240, onComplete: () => trail.destroy() });
+          this.burst(m.x, m.y, 0xffb347, 34, Math.max(220, radius * 2.4));
+          this.burst(m.x, m.y, 0xfff3c8, 18, 160);
+          this.burst(m.x, m.y, 0xc49bff, 16, 200);
+          const d = Math.hypot((this.local?.sprite.x ?? -9999) - m.x, (this.local?.sprite.y ?? -9999) - m.y);
+          if (d < 360) this.screenShake(240, 0.01);
+          sfx.play("fireball");
+          break;
+        }
+        case "starSeal": {
+          this.burst(m.x, m.y - 12, 0xffe08a, 28, 150);
+          this.burst(m.x, m.y - 12, 0xa9c6ff, 16, 100);
+          this.floatText(m.x, m.y - 52, `星盘 ${m.count ?? 1}/3`, "#ffe9a6", 15);
+          sfx.play("cast");
           break;
         }
         case "tradeDone": {
@@ -1214,7 +1320,7 @@ export class GameScene extends Phaser.Scene {
         const age = now - t.burstAt;
         if (age > 220) { this.telegraphs.delete(id); continue; }
         const a = 0.5 * (1 - age / 220);
-        tg.fillStyle(t.skill === "breath" ? 0xff6b8a : 0xffa24d, a);
+        tg.fillStyle(t.skill === "breath" ? 0xff6b8a : t.skill === "pillar" ? 0x9fe8ff : t.skill === "meteor" ? 0xffb347 : 0xffa24d, a);
         if (t.skill === "breath") {
           tg.beginPath();
           tg.moveTo(t.x, t.y);
@@ -1231,7 +1337,7 @@ export class GameScene extends Phaser.Scene {
       if (elapsed >= t.dur) { if (elapsed > t.dur+300) this.telegraphs.delete(id); continue; }
       const progress = Math.min(1, Math.max(0, elapsed / Math.max(1,t.dur)));
       const remaining = 1 - progress;
-      const color = t.skill === "breath" ? 0xff5a7a : 0xff7a3d;
+      const color = t.skill === "breath" ? 0xff5a7a : t.skill === "pillar" ? 0x7fe8ff : t.skill === "meteor" ? 0xffb347 : 0xff7a3d;
       if (t.skill === "breath") {
         const a0 = t.aim - t.arc / 2, a1 = t.aim + t.arc / 2;
         tg.fillStyle(color, 0.12 + 0.1 * progress);
@@ -1315,6 +1421,10 @@ export class GameScene extends Phaser.Scene {
       if (best === 999) {
         const sealIdx = SEAL_POS.findIndex((s, i) => !bridge.flags[SEALS[i].id] && Math.hypot(s.x - local.sprite.x, s.y - local.sprite.y) < 58);
         if (sealIdx >= 0) hint = "按 E 点亮符文石柱";
+      }
+      if (best === 999) {
+        const starIdx = STAR_SEAL_POS.findIndex((s) => !bridge.flags[s.id] && Math.hypot(s.x - local.sprite.x, s.y - local.sprite.y) < 58);
+        if (starIdx >= 0) hint = "按 E 点亮星盘机关";
       }
       if (best === 999 && !bridge.flags.mireGate && Math.hypot(TOTEM_POS.x - local.sprite.x, TOTEM_POS.y - local.sprite.y) < 60) {
         hint = "按 E 转动腐沼图腾，退去南部荆棘";

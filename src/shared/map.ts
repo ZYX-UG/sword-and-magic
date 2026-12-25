@@ -1,7 +1,7 @@
 // 共享地图：客户端渲染与服务端碰撞用同一份数据
 export const TILE = 32;
 export const MAP_W = 48;
-export const MAP_H = 56;
+export const MAP_H = 72;
 
 export const T = {
   Grass: 0,
@@ -16,6 +16,11 @@ export const T = {
   Flower: 9,
   Thorn: 10,
   RuneGate: 11,
+  Void: 12,
+  StarFloor: 13,
+  StarGate: 14,
+  StarDoor: 15,
+  StarSeal: 16,
 } as const;
 
 export interface WorldFlags {
@@ -26,10 +31,18 @@ export interface WorldFlags {
   seal2: boolean;
   seal3: boolean;
   caveGate: boolean;
+  starGate: boolean;
+  starA: boolean;
+  starB: boolean;
+  starC: boolean;
+  starCore: boolean;
 }
 
 export function defaultFlags(): WorldFlags {
-  return { vines: false, boulder: false, mireGate: false, seal1: false, seal2: false, seal3: false, caveGate: false };
+  return {
+    vines: false, boulder: false, mireGate: false, seal1: false, seal2: false, seal3: false, caveGate: false,
+    starGate: false, starA: false, starB: false, starC: false, starCore: false,
+  };
 }
 
 export const CHESTS = [
@@ -38,6 +51,8 @@ export const CHESTS = [
   { id: "ruins", name: "遗迹宝箱", tx: 34, ty: 6 },
   { id: "mire", name: "腐沼宝箱", tx: 5, ty: 51 },
   { id: "cave", name: "龙眠宝箱", tx: 41, ty: 51 },
+  { id: "sky", name: "观星秘藏", tx: 32, ty: 65 },
+  { id: "skyhidden", name: "星穹暗格", tx: 42, ty: 63 },
 ];
 
 export interface ShrineDef { id: string; name: string; tx: number; ty: number }
@@ -45,6 +60,7 @@ export const SHRINES: ShrineDef[] = [
   { id: "village", name: "晨风神龛", tx: 8, ty: 8 },
   { id: "mire", name: "腐沼神龛", tx: 4, ty: 45 },
   { id: "cave", name: "龙眠神龛", tx: 34, ty: 42 },
+  { id: "sky", name: "观星神龛", tx: 36, ty: 62 },
 ];
 
 export const SPIRIT_TILE = { tx: 8, ty: 8 }; // 主城存档点神龛
@@ -64,11 +80,20 @@ export const MIRE_SOUTH = { x0: 3, y0: 47, x1: 20, y1: 54 };
 export const CAVE_SOUTH = { x0: 28, y0: 46, x1: 44, y1: 53 };
 export const MIRE_GATE = { x0: 2, x1: 21, ty: 46 };
 export const CAVE_GATE = { x0: 28, x1: 44, ty: 45 };
+export const SKY_CORE = { x0: 31, y0: 67, x1: 41, y1: 71 };
+export const SKY_OBSERVATORY = { x0: 31, y0: 61, x1: 43, y1: 65 };
+export const STAR_GATE_TILE = { tx: 36, ty: 54 };
+export const STAR_DOOR_ROW = { x0: 32, x1: 40, ty: 66 };
 export const TOTEM_TILE = { tx: 16, ty: 41 };
 export const SEALS = [
   { id: "seal1", tx: 30, ty: 41 },
   { id: "seal2", tx: 43, ty: 42 },
   { id: "seal3", tx: 36, ty: 43 },
+];
+export const STAR_SEALS = [
+  { id: "starA", tx: 32, ty: 62 },
+  { id: "starB", tx: 40, ty: 62 },
+  { id: "starC", tx: 36, ty: 64 },
 ];
 
 function txCenter(tx: number) {
@@ -80,6 +105,7 @@ export const SHRINE_POS = { x: txCenter(SPIRIT_TILE.tx), y: txCenter(SPIRIT_TILE
 export const SHRINE_POS_LIST = SHRINES.map((s) => ({ ...s, x: txCenter(s.tx), y: txCenter(s.ty) }));
 export const TOTEM_POS = { x: txCenter(TOTEM_TILE.tx), y: txCenter(TOTEM_TILE.ty) };
 export const SEAL_POS = SEALS.map((s) => ({ ...s, x: txCenter(s.tx), y: txCenter(s.ty) }));
+export const STAR_SEAL_POS = STAR_SEALS.map((s) => ({ ...s, x: txCenter(s.tx), y: txCenter(s.ty) }));
 export const SPAWN_POS = { x: txCenter(SPAWN_TILE.tx), y: txCenter(SPAWN_TILE.ty) };
 
 export type Affix = "berserk" | "shield" | "summoner";
@@ -95,7 +121,11 @@ export type EnemyType =
   | "mireboss"
   | "bat"
   | "golem"
-  | "caveboss";
+  | "caveboss"
+  | "comet"
+  | "stararcher"
+  | "voidpriest"
+  | "starlord";
 
 export interface EnemySpawn {
   type: EnemyType;
@@ -143,6 +173,16 @@ export const ENEMY_SPAWNS: EnemySpawn[] = [
   { type: "bat", tx: 38, ty: 49 },
   { type: "golem", tx: 42, ty: 48, affix: "summoner" },
   { type: "caveboss", tx: 36, ty: 51 },
+  // 星陨天宫
+  { type: "comet", tx: 34, ty: 57 },
+  { type: "comet", tx: 38, ty: 58, affix: "berserk" },
+  { type: "stararcher", tx: 39, ty: 58 },
+  { type: "voidpriest", tx: 33, ty: 64 },
+  { type: "comet", tx: 33, ty: 63, affix: "summoner" },
+  { type: "stararcher", tx: 40, ty: 64, affix: "shield" },
+  { type: "voidpriest", tx: 36, ty: 69 },
+  { type: "comet", tx: 38, ty: 70 },
+  { type: "starlord", tx: 36, ty: 70 },
 ];
 
 function fill(g: number[][], x0: number, y0: number, x1: number, y1: number, v: number) {
@@ -227,6 +267,17 @@ export function buildMap(): number[][] {
   fill(g, 39, 47, 39, 48, T.Wall);
   fill(g, CAVE_GATE.x0, CAVE_GATE.ty, CAVE_GATE.x1, CAVE_GATE.ty, T.RuneGate);
 
+  // 星陨天宫：龙眠洞窟南墙后的星门通往云上天宫
+  fill(g, 0, 56, 47, 71, T.Void);
+  fill(g, STAR_GATE_TILE.tx - 1, STAR_GATE_TILE.ty, STAR_GATE_TILE.tx + 1, STAR_GATE_TILE.ty, T.StarGate);
+  fill(g, 33, 55, 39, 59, T.StarFloor); // 星门栈台
+  fill(g, 35, 60, 37, 60, T.StarFloor); // 星桥
+  fill(g, 31, 61, 41, 65, T.StarFloor); // 观星台
+  fill(g, 42, 63, 43, 63, T.StarFloor); // 暗格小径
+  fill(g, STAR_DOOR_ROW.x0, STAR_DOOR_ROW.ty, STAR_DOOR_ROW.x1, STAR_DOOR_ROW.ty, T.StarDoor);
+  fill(g, 31, 67, 41, 71, T.StarFloor); // 天宫核心
+  for (const s of STAR_SEALS) g[s.ty][s.tx] = T.StarSeal;
+
   // 森林随机树木，避开路径、出生点与宝箱
   const clear: { tx: number; ty: number; r: number }[] = [
     ...ENEMY_SPAWNS.map((s) => ({ tx: s.tx, ty: s.ty, r: s.type === "troll" ? 3 : 2 })),
@@ -260,11 +311,13 @@ export function tileAt(px: number, py: number): number {
 }
 
 export function isBlockingTile(t: number, flags: WorldFlags): boolean {
-  if (t === T.Water || t === T.Tree || t === T.Wall) return true;
+  if (t === T.Water || t === T.Tree || t === T.Wall || t === T.Void) return true;
   if (t === T.Vine) return !flags.vines;
   if (t === T.Crack) return !flags.boulder;
   if (t === T.Thorn) return !flags.mireGate;
   if (t === T.RuneGate) return !flags.caveGate;
+  if (t === T.StarGate) return !flags.starGate;
+  if (t === T.StarDoor) return !flags.starCore;
   return false;
 }
 
@@ -297,5 +350,6 @@ export function inBossArea(type: string, px: number, py: number): boolean {
   if (type === "boss") return inBossRoom(px, py);
   if (type === "mireboss") return inMireSouth(px, py);
   if (type === "caveboss") return inCaveSouth(px, py);
+  if (type === "starlord") return inRect(px, py, SKY_CORE);
   return false;
 }

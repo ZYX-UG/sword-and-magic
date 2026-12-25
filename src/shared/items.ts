@@ -7,7 +7,7 @@ export const SLOT_NAMES: Record<EquipSlot, string> = {
   spell: "法术",
 };
 
-export type SpellType = "fireball" | "heal" | "blink" | "chain" | "nova";
+export type SpellType = "fireball" | "heal" | "blink" | "chain" | "nova" | "meteor";
 export type ProjectileKind = "bolt" | "arrow";
 
 export interface SpellDef {
@@ -87,6 +87,16 @@ export const ITEMS: Record<string, ItemDef> = {
     desc: "沉重的镰刀。造成伤害的 12% 回复自身生命。",
     dmg: 22, cd: 0.62, range: 66, arc: 1.9, crit: 0.08, knockback: 40, lifesteal: 0.12,
   },
+  comet_staff: {
+    id: "comet_staff", name: "陨星法杖", slot: "weapon", color: "#ffb86b",
+    desc: "射出高能星矢。法术伤害提高 45%。",
+    dmg: 18, cd: 0.45, range: 360, crit: 0.08, projectile: "bolt", spellPower: 0.45,
+  },
+  starfall_blade: {
+    id: "starfall_blade", name: "星陨之刃", slot: "weapon", color: "#ffd47a", set: "astral",
+    desc: "星陨守望的毕业兵刃。高额伤害、暴击与击退，法术伤害提高 15%。",
+    dmg: 42, cd: 0.5, range: 72, arc: 1.75, crit: 0.12, knockback: 60, spellPower: 0.15,
+  },
   cloth_robe: {
     id: "cloth_robe", name: "学徒布袍", slot: "armor", color: "#8fc7ff",
     desc: "基础护甲，提供 80 点生命上限。",
@@ -111,6 +121,16 @@ export const ITEMS: Record<string, ItemDef> = {
     id: "dragon_scale", name: "龙鳞胸甲", slot: "armor", color: "#ff9d5c", set: "berserker",
     desc: "生命上限 150，减伤 15%，移动速度 -4%。",
     maxHp: 150, dr: 0.15, speedPct: -0.04,
+  },
+  void_cloak: {
+    id: "void_cloak", name: "星纱斗篷", slot: "armor", color: "#8fa8ff",
+    desc: "15% 闪避，移动速度 +10%，生命上限 110，法力上限 40。",
+    maxHp: 110, maxMp: 40, dodge: 0.15, speedPct: 0.1,
+  },
+  starweave_robe: {
+    id: "starweave_robe", name: "星织法袍", slot: "armor", color: "#a78bfa", set: "astral",
+    desc: "星陨守望的毕业法袍。生命上限 160，法力上限 60，减伤 12%，法术强度 +25%。",
+    maxHp: 160, maxMp: 60, dr: 0.12, spellPower: 0.25,
   },
   traveler_charm: {
     id: "traveler_charm", name: "旅者护符", slot: "trinket", color: "#9be36b",
@@ -142,6 +162,16 @@ export const ITEMS: Record<string, ItemDef> = {
     desc: "暴击率 +6%，移动速度 +4%。",
     crit: 0.06, speedPct: 0.04,
   },
+  meteor_core: {
+    id: "meteor_core", name: "陨核吊坠", slot: "trinket", color: "#ff8f6b",
+    desc: "生命上限 +50，暴击率 +5%，吸血 +8%。",
+    maxHp: 50, crit: 0.05, lifesteal: 0.08,
+  },
+  astral_eye: {
+    id: "astral_eye", name: "星界之眼", slot: "trinket", color: "#ffd166", set: "astral",
+    desc: "星陨守望的毕业饰品。暴击率 +8%，吸血 +8%，法力上限 +40，法术强度 +15%。",
+    maxHp: 40, maxMp: 40, crit: 0.08, lifesteal: 0.08, spellPower: 0.15,
+  },
   fireball: {
     id: "fireball", name: "火球术", slot: "spell", color: "#ff9b3d",
     desc: "消耗 20 法力，发射火球造成 26 点法术伤害。可烧毁藤蔓障碍。",
@@ -167,6 +197,11 @@ export const ITEMS: Record<string, ItemDef> = {
     desc: "消耗 32 法力，冻结周围 130 范围内敌人，造成伤害并减速 50% 持续 2.5 秒。冷却 7 秒。",
     spell: { type: "nova", cost: 32, cd: 7, power: 30, radius: 130, slow: 0.5, slowMs: 2500 },
   },
+  meteor: {
+    id: "meteor", name: "陨星术", slot: "spell", color: "#ffb347",
+    desc: "消耗 55 法力，召来陨星轰击瞄准方向 360 距离内的区域，对 110 范围内敌人造成 70 点伤害并减速 35% 持续 1.5 秒。冷却 8 秒。",
+    spell: { type: "meteor", cost: 55, cd: 8, power: 70, range: 360, radius: 110, slow: 0.35, slowMs: 1500 },
+  },
 };
 
 export interface SetDef {
@@ -191,6 +226,10 @@ export const SETS: Record<string, SetDef> = {
     id: "hunter", name: "猎手", pieces: ["storm_bow", "shadow_cloak", "hunter_eye"], need: 2,
     desc: "2件：暴击率 +8%，移动速度 +5%。", bonus: { crit: 0.08, speedPct: 0.05 },
   },
+  astral: {
+    id: "astral", name: "星陨守望", pieces: ["starfall_blade", "starweave_robe", "astral_eye"], need: 3,
+    desc: "3件：法术强度 +25%，暴击率 +8%，吸血 +6%。", bonus: { spellPower: 0.25, crit: 0.08, lifesteal: 0.06 },
+  },
 };
 
 export const CHEST_LOOT: Record<string, { items: string[]; gold: number }> = {
@@ -199,6 +238,8 @@ export const CHEST_LOOT: Record<string, { items: string[]; gold: number }> = {
   ruins: { items: ["twin_daggers", "mana_crystal", "chain_lightning"], gold: 60 },
   mire: { items: ["swift_boots", "storm_bow"], gold: 120 },
   cave: { items: ["dragon_scale", "blood_reaper"], gold: 180 },
+  sky: { items: ["comet_staff", "void_cloak"], gold: 260 },
+  skyhidden: { items: ["meteor", "meteor_core"], gold: 320 },
 };
 
 export const ELITE_POOLS: Record<string, string[]> = {
@@ -207,9 +248,13 @@ export const ELITE_POOLS: Record<string, string[]> = {
   archer: ["shadow_cloak", "mana_robe", "frost_wand", "hunter_eye"],
   mireking: ["mana_robe", "frost_wand", "frost_nova", "swift_boots"],
   caveking: ["dragon_scale", "blood_reaper", "chain_lightning", "hunter_eye"],
+  comet: ["comet_staff", "void_cloak", "meteor_core"],
+  stararcher: ["comet_staff", "void_cloak", "meteor_core"],
+  voidpriest: ["comet_staff", "void_cloak", "meteor"],
+  starlord: ["starfall_blade", "starweave_robe", "astral_eye", "meteor"],
 };
 
-export const BOSS_REPEAT_POOL = ["blood_reaper", "dragon_scale", "mana_robe", "frost_nova", "chain_lightning", "hunter_eye"];
+export const BOSS_REPEAT_POOL = ["blood_reaper", "dragon_scale", "mana_robe", "frost_nova", "chain_lightning", "hunter_eye", "comet_staff", "void_cloak", "meteor_core", "meteor"];
 
 export type AffixKey = "atk" | "hp" | "mp" | "crit" | "dr" | "dodge" | "speed" | "lifesteal" | "spell" | "regen";
 export interface Affix { k: AffixKey; v: number; }

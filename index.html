@@ -8,42 +8,53 @@
     <!-- Critical shell is intentionally part of the HTML; game CSS loads with the game. -->
     <style>
 :root {
-  --panel: rgba(13, 19, 28, 0.88);
-  --line: #2e3b4d;
-  --gold: #ffd166;
-  --text: #e8eef7;
-  --muted: #8b9bb0;
+  --panel: rgba(10, 24, 29, 0.9);
+  --line: #35555b;
+  --gold: #f4d58d;
+  --jade: #7fe0c0;
+  --text: #edf5f0;
+  --muted: #96aaa8;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0c1118; color: var(--text); font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif; }
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: radial-gradient(circle at 50% 0%, #152c34, #070e13 72%); color: var(--text); font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif; }
 button, input, select { font-family: inherit; }
 .hidden { display: none !important; }
 /* ---------- 按钮 ---------- */
-.btn { font: inherit; font-size: 13px; padding: 8px 14px; color: var(--text); background: #1a2534; border: 1px solid #3a4f6b; border-radius: 5px; cursor: pointer; transition: background 0.12s, border-color 0.12s; line-height: 1.2; }
-.btn:hover:not(:disabled) { background: #25354a; border-color: #56749a; }
+.btn { font: inherit; font-size: 13px; padding: 8px 14px; color: #eaf5ee; background: linear-gradient(180deg, #203b3c, #13272b); border: 1px solid #44686a; border-radius: 6px; cursor: pointer; transition: background 0.12s, border-color 0.12s, box-shadow 0.12s; line-height: 1.2; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06); }
+.btn:hover:not(:disabled) { background: linear-gradient(180deg, #2b5050, #193438); border-color: #7fc9b3; }
 .btn:active:not(:disabled) { transform: translateY(1px); }
 .btn:disabled { opacity: 0.45; cursor: default; }
 .btn.small { padding: 4px 9px; font-size: 12px; }
-.btn.primary { background: linear-gradient(#e9b44c, #c98a2a); border-color: #f0c877; color: #1b1405; font-weight: 700; }
-.btn.primary:hover:not(:disabled) { background: #f0bd5c; }
+.btn.primary { background: linear-gradient(180deg, #f8dc96, #d2a24c); border-color: #f8e3b0; color: #1f1606; font-weight: 700; box-shadow: 0 2px 10px rgba(240, 190, 90, 0.22); }
+.btn.primary:hover:not(:disabled) { background: linear-gradient(180deg, #ffe7ad, #e0b25d); }
 .btn.danger { background: #4a1f24; border-color: #8b3a42; color: #ffd9d9; }
 .btn.danger:hover:not(:disabled) { background: #5f262d; }
 
 /* ---------- 登录 ---------- */
-#auth { position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 50% 30%, #1a2a3f, #070b11 70%); }
-.auth-card { width: min(380px, 92vw); background: rgba(13, 19, 28, 0.94); border: 1px solid #33465f; border-radius: 10px; padding: 28px 30px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55); }
-.auth-card h1 { margin: 0 0 6px; text-align: center; font-size: 30px; letter-spacing: 4px; color: #ffe2a0; font-weight: 700; }
-.auth-card h1 span { color: #8fd0ff; font-size: 18px; letter-spacing: 2px; margin-left: 8px; }
-.tagline { text-align: center; color: #93a6bf; font-size: 12px; margin: 0 0 18px; }
-.tabs { display: flex; margin-bottom: 16px; border-bottom: 1px solid #2c3b4f; }
-.tab { flex: 1; background: none; border: none; color: #8fa1b8; padding: 9px 0; font-size: 15px; cursor: pointer; border-bottom: 2px solid transparent; }
+#auth { position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center; overflow: hidden; background:
+  radial-gradient(circle at 50% 26%, rgba(66, 126, 122, 0.42), transparent 46%),
+  radial-gradient(circle at 82% 12%, rgba(244, 213, 141, 0.16), transparent 32%),
+  radial-gradient(circle at 14% 82%, rgba(94, 90, 184, 0.26), transparent 38%),
+  linear-gradient(165deg, #12262f 0%, #091319 48%, #060b10 100%); }
+#auth::before { content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0.7; background-image:
+  radial-gradient(1.5px 1.5px at 12% 18%, #ffeab5 50%, transparent 52%), radial-gradient(1px 1px at 27% 8%, #bfeee1 50%, transparent 52%),
+  radial-gradient(1.5px 1.5px at 68% 14%, #ffeab5 50%, transparent 52%), radial-gradient(1px 1px at 86% 32%, #d9d1ff 50%, transparent 52%),
+  radial-gradient(1px 1px at 42% 78%, #fff 50%, transparent 52%), radial-gradient(1.5px 1.5px at 92% 74%, #ffeab5 50%, transparent 52%),
+  radial-gradient(1px 1px at 8% 62%, #c7f3e8 50%, transparent 52%), radial-gradient(1px 1px at 58% 92%, #ffeab5 50%, transparent 52%); }
+.auth-card { position: relative; width: min(390px, 92vw); background: linear-gradient(165deg, rgba(21, 43, 48, 0.97), rgba(8, 20, 26, 0.98)); border: 1px solid #4a6d6c; border-radius: 16px; padding: 34px 32px 26px; box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(244, 213, 141, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+.auth-card::before { content: "✦ ✦ ✦"; display: block; text-align: center; color: #f4d58d; letter-spacing: 10px; font-size: 11px; margin: -10px 0 12px; opacity: 0.85; }
+.auth-card h1 { margin: 0 0 6px; text-align: center; font-family: "STSong", "Songti SC", "SimSun", Georgia, serif; font-size: 34px; letter-spacing: 6px; color: #f8dd9e; font-weight: 700; text-shadow: 0 2px 16px rgba(244, 213, 141, 0.28); }
+.auth-card h1 span { color: #8fe5d0; font-size: 17px; letter-spacing: 3px; margin-left: 8px; }
+.tagline { text-align: center; color: #9eb8b5; font-size: 12px; letter-spacing: 2px; margin: 0 0 20px; }
+.tabs { display: flex; margin-bottom: 16px; border-bottom: 1px solid #2d4b50; }
+.tab { flex: 1; background: none; border: none; color: #8ba7a5; padding: 9px 0; font-size: 15px; cursor: pointer; border-bottom: 2px solid transparent; transition: color 0.12s, border-color 0.12s; }
 .tab.active { color: var(--gold); border-bottom-color: var(--gold); }
-#authForm label { display: block; font-size: 12px; color: #a9b8cc; margin-bottom: 12px; }
-#authForm input { width: 100%; margin-top: 5px; background: #0b121c; border: 1px solid #2f4057; color: #eef4ff; padding: 9px 10px; border-radius: 5px; font-size: 14px; outline: none; }
+#authForm label { display: block; font-size: 12px; color: #abc2be; margin-bottom: 12px; }
+#authForm input { width: 100%; margin-top: 5px; background: #081419; border: 1px solid #315158; color: #eef7f2; padding: 10px 11px; border-radius: 6px; font-size: 14px; outline: none; }
 #authForm input:focus { border-color: var(--gold); }
 #authError { color: #ff8b8b; font-size: 12px; min-height: 18px; margin-bottom: 8px; line-height: 1.4; }
-#authSubmit { width: 100%; padding: 11px; font-size: 15px; }
-.foot { text-align: center; color: #6f8199; font-size: 11px; margin: 14px 0 0; }
+#authSubmit { width: 100%; padding: 12px; font-size: 15px; letter-spacing: 3px; }
+.foot { text-align: center; color: #738c8b; font-size: 11px; margin: 14px 0 0; }
 
 
 [hidden] { display: none !important; }
