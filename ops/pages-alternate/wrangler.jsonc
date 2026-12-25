@@ -1,0 +1,15 @@
+{
+  "name": "sword-and-magic-play",
+  "pages_build_output_dir": "../../dist/pages-alternate",
+  "compatibility_date": "2026-12-01",
+  "send_metrics": false,
+  "services": [],
+  "vars": { "PUBLIC_HOST": "" },
+  "env": {
+    "preview": { "services": [], "vars": { "PUBLIC_HOST": "" } },
+    "production": {
+      "services": [{ "binding": "GAME", "service": "sword-and-magic" }],
+      "vars": { "PUBLIC_HOST": "sword-and-magic-play.pages.dev" }
+    }
+  }
+}
