@@ -108,9 +108,15 @@ try {
   check(snap(peers[4]).players.length === 5, "five authenticated WebSockets");
   check((await until(a, m => m.t === "sync")).bounty.have === 2, "old bounty loads");
 
+  check(!("q" in pos(a)) && !("mt" in pos(a)), "legacy clients need no movement acknowledgment");
   const before = pos(a).x;
-  send(a, { t: "input", aim: 0, keys: { right: true } }); await sleep(350);
-  send(a, { t: "input", aim: 0, keys: {} }); await sleep(150);
+  send(a, { t: "input", q: 4, aim: 0, keys: { right: true } }); await sleep(170);
+  const applied = pos(a);
+  check(applied.q === 4 && Number.isSafeInteger(applied.mt) && applied.mt <= snap(a).now, "touch edge echoed with server simulation time");
+  send(a, { t: "input", q: 4, aim: 1, keys: { right: true } }); await sleep(180);
+  check(pos(a).mt === applied.mt, "same intent renewal/aim does not reset the acknowledged edge");
+  send(a, { t: "input", q: 5, aim: 0, keys: {} }); await sleep(150);
+  check(pos(a).q === 5 && pos(a).mt >= applied.mt, "stop acknowledged without extra packets");
   const x = pos(a).x;
   check(x > before + 15, "authoritative movement, no repeat input");
   a.events.length = 0;

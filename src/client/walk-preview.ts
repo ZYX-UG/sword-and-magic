@@ -7,7 +7,7 @@ const STALE_MS = 450;
 
 // Same 9px collision footprint / axis order as world.tryMovePlayer. Use
 // short substeps as even a late frame must not jump through a corner.
-function walkTo(p: XY, x: number, y: number, stand: Stand) {
+export function walkTo(p: XY, x: number, y: number, stand: Stand) {
   const dx = x - p.x, dy = y - p.y;
   const n = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 4));
   for (let i = 0; i < n; i++) {
@@ -36,12 +36,16 @@ export class WalkPreview {
     if (moving && !this.walking) this.started = now;
     if (!moving && this.walking) this.stopped = now;
     this.walking = moving;
-    if (now - Math.max(this.started, this.received) > STALE_MS) return false;
     // A parked world need not send idle snapshots. Permit a short start, not
     // an unbounded extrapolation if the connection is silent.
     const cap = Math.min(24, speed * MAX_LEAD_MS / 1000);
     const distance = Math.hypot(p.x - tx, p.y - ty);
     const bounded: Stand = (x, y) => (x - tx) ** 2 + (y - ty) ** 2 <= cap * cap + 1e-8 && stand(x, y);
+    if (now - Math.max(this.started, this.received) > STALE_MS) {
+      // Waiting for the first acknowledged edge: freeze a legal preview.
+      // The ordinary lerp would run a held joystick backwards to stale data.
+      return moving && distance > 0.001 && distance <= cap + 1e-6 && stand(p.x, p.y);
+    }
     if (distance > cap + 1e-6) {
       // A fresh anchor can move the entire circle. Rebuild the nearest
       // legal preview from the authoritative foot, never through geometry.
