@@ -11,6 +11,7 @@ import type { WorldFlags } from "../shared/map";
 import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./textures";
 import { sfx } from "./audio";
+import { initComfort, bindComfort } from "./comfort";
 import { createFieldParty } from "./field-party";
 import { combatClock } from "./combat-timeline";
 import { motionDiag } from "./motion-diagnostics";
@@ -44,6 +45,7 @@ let bossKills = 0;
 let bounty: any = null;
 let party: any = null;
 let firstFireball = false;
+let supportsPractice = false;
 const fieldParty = createFieldParty(send, text => toast(text), drawMinimap);
 let trade: any = null;
 let market: any[] = [];
@@ -220,7 +222,7 @@ function boot() {
 }
 
 function bindUI() {
-  fieldParty.bind();
+  fieldParty.bind(); initComfort();
   document.querySelectorAll<HTMLElement>("[data-open]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const kind = btn.dataset.open!;
@@ -340,7 +342,7 @@ function connect() {
   if (!username) return;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const sock = new WebSocket(`${proto}//${location.host}/ws`);
+  const sock = new WebSocket(`${proto}//${location.host}/ws?practice=1`);
   socket = sock; economyStream = ""; economySeq = 0;
   const dialingAt = performance.now();
   let heartbeat = 0, waitingForPong = false, pingAt = 0;
@@ -401,6 +403,7 @@ function connect() {
 function onMessage(msg: any) {
   switch (msg.t) {
     case "welcome":
+      supportsPractice = msg.practiceDuels === true;
       fieldParty.syncClock(msg.now);
       economyStream = msg.economyStream || "";
       reconnectAttempts = 0;
@@ -458,9 +461,20 @@ function onMessage(msg: any) {
     case "tradeRequest":
       showInvite("tradeInvite", `${msg.from} 想与你交易`, () => send({ t: "trade", action: "accept" }), () => send({ t: "trade", action: "decline" }));
       break;
-    case "duelInvite":
-      showInvite("duelInvite", `${msg.from} 向你发起决斗`, () => send({ t: "duel", action: "accept" }), () => send({ t: "duel", action: "decline" }));
+    case "practiceCancel":
+      if ($("duelInvite").dataset.practiceRef === String(msg.ref)) {
+        $("duelInvite").classList.add("hidden"); $("duelInvite").replaceChildren();
+      }
       break;
+    case "practiceInvite":
+    case "duelInvite": {
+      const practice = msg.t === "practiceInvite";
+      $("duelInvite").dataset.practiceRef = practice ? String(msg.ref) : "";
+      showInvite("duelInvite", `${msg.from} 邀你${practice ? "友好切磋（不计积分／胜负）" : "计分决斗（影响积分／胜负）"}`,
+        () => send({ t:"duel", action:practice ? "acceptPractice" : "accept", ref:msg.ref }),
+        () => send({ t:"duel", action:"decline", ref:msg.ref }));
+      break;
+    }
     case "trade":
       trade = msg.trade || null;
       if (currentModal === "trade") renderTrade();
@@ -542,6 +556,11 @@ function updateDeathState() {
   refreshEnabled();
 }
 
+// Patch changing labels only; replacing text nodes every 20 Hz resets selection and
+// creates needless style/accessibility work even when hp, mana, counts and cooldowns are stable.
+function setHudText(id:string, value:string) { const n=$(id); if(n.textContent!==value)n.textContent=value; }
+function setHudWidth(id:string, value:string) { const n=$(id); if(n.style.width!==value)n.style.width=value; }
+
 function updateHud() {
   const me = localPlayer();
   if (me) { hp = me.hp; mp = me.mp; }
@@ -549,26 +568,28 @@ function updateHud() {
   const maxMp = Math.max(1, stats?.maxMp || me?.maxMp || 100);
   const hpPct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
   const mpPct = Math.max(0, Math.min(100, (mp / maxMp) * 100));
-  $("hpFill").style.width = `${hpPct}%`;
-  $("mpFill").style.width = `${mpPct}%`;
-  $("hpText").textContent = `${Math.max(0, Math.ceil(hp))} / ${maxHp}`;
-  $("mpText").textContent = `${Math.max(0, Math.ceil(mp))} / ${maxMp}`;
-  $("goldText").textContent = `金币 ${gold}`;
-  $("onlineText").textContent = `在线 ${online.length}`;
+  setHudWidth("hpFill", `${hpPct}%`);
+  setHudWidth("mpFill", `${mpPct}%`);
+  setHudText("hpText", `${Math.max(0, Math.ceil(hp))} / ${maxHp}`);
+  setHudText("mpText", `${Math.max(0, Math.ceil(mp))} / ${maxMp}`);
+  setHudText("goldText", `金币 ${gold}`);
+  setHudText("onlineText", `在线 ${online.length}`);
 
   const spInst = inventory.find((i) => i.uid === equipped.spell);
-  $("spellName").textContent = spInst ? itemName(spInst.itemId) : "未装备法术";
+  setHudText("spellName", spInst ? itemName(spInst.itemId) : "未装备法术");
 
   const BOSS_TYPES = ["boss", "mireboss", "caveboss"];
   const boss = (snapshot?.enemies || []).find((e: any) => !e.dead && BOSS_TYPES.includes(e.type) && !!me && inBossArea(e.type, me.x, me.y));
+  $("hud").classList.toggle("with-boss", !!boss);
   const bossBar = $("bossBar");
   if (boss) {
     bossBar.classList.remove("hidden");
     const pct = Math.max(0, Math.min(100, (boss.hp / Math.max(1, boss.maxHp)) * 100));
-    $("bossFill").style.width = `${pct}%`;
+    setHudWidth("bossFill", `${pct}%`);
     const bossName = bossBar.querySelector(".boss-name");
-    if (bossName) bossName.textContent = `${ENEMY_NAMES[boss.type] ?? "首领"}　阶段 ${boss.phase ?? 1}`;
-    $("bossText").textContent = `${Math.ceil(boss.hp)} / ${boss.maxHp}`;
+    const name = `${ENEMY_NAMES[boss.type] ?? "首领"}　阶段 ${boss.phase ?? 1}`;
+    if (bossName && bossName.textContent !== name) bossName.textContent = name;
+    setHudText("bossText", `${Math.ceil(boss.hp)} / ${boss.maxHp}`);
   } else {
     bossBar.classList.add("hidden");
   }
@@ -685,8 +706,8 @@ function updateCooldowns() {
     };
     mark("touchDash", d); mark("touchSpell", s);
   }
-  $("dashCd").textContent = d > 0 ? `翻滚 ${(d / 1000).toFixed(1)}s` : "翻滚就绪";
-  $("spellCd").textContent = s > 0 ? `法术 ${(s / 1000).toFixed(1)}s` : "法术就绪";
+  setHudText("dashCd", d > 0 ? `翻滚 ${(d / 1000).toFixed(1)}s` : "翻滚就绪");
+  setHudText("spellCd", s > 0 ? `法术 ${(s / 1000).toFixed(1)}s` : "法术就绪");
   $("dashCd").classList.toggle("cooling", d > 0);
   $("spellCd").classList.toggle("cooling", s > 0);
 }
@@ -896,7 +917,7 @@ function renderSocial() {
   const body = $("modalBody");
   body.innerHTML = "";
   const others = online.filter((n) => n !== username);
-  body.appendChild(el("p", "hint", "同一片大世界。组队最多 5 人；交易需要靠近对方；决斗在村外或竞技场进行，死亡不会掉落装备。"));
+  body.appendChild(el("p", "hint", "同一片大世界。组队最多 5 人；交易需靠近。村外可约计分决斗；友好切磋限竞技场外，不计积分或胜负场，双方须使用新版。"));
   const cols = el("div", "social-cols");
 
   const onlineCol = el("section", "inv-col");
@@ -913,7 +934,8 @@ function renderSocial() {
       send({ t: "party", action: "invite", target: name });
     });
     mk("交易", () => send({ t: "trade", action: "request", target: name }));
-    mk("决斗", () => send({ t: "duel", action: "request", target: name }));
+    mk("计分决斗", () => send({ t: "duel", action: "request", target: name }));
+    if (supportsPractice) mk("友好切磋", () => send({ t: "duel", action: "requestPractice", target: name }));
     mk("私聊", () => { closeModal(); const input = $("chatInput") as HTMLInputElement; input.value = `/w ${name} `; focusChat(); });
     row.appendChild(btns);
     list.appendChild(row);
@@ -943,7 +965,7 @@ function renderSocial() {
   body.appendChild(cols);
 
   body.appendChild(el("h3", "", "竞技场积分排行榜"));
-  body.appendChild(el("p", "hint", `决斗或在竞技场击败其他玩家可获得积分。我的积分：${arenaRating}（${arenaWins} 胜 / ${arenaLosses} 负）`));
+  body.appendChild(el("p", "hint", `计分决斗和竞技场击杀结算积分；友好切磋不改变积分与胜负场。我的积分：${arenaRating}（${arenaWins} 胜 / ${arenaLosses} 负）`));
   const boardList = el("div", "player-list");
   if (!arenaBoard.length) boardList.appendChild(el("p", "muted", "还没有积分记录。"));
   arenaBoard.forEach((r: any, i: number) => {
@@ -1166,7 +1188,7 @@ function renderBounty() {
   if (currentModal !== "bounty") return;
   const body = $("modalBody");
   body.innerHTML = "";
-  body.appendChild(el("p", "hint", "赏金悬赏：击败指定怪物推进进度，在线队友击杀也计入。完成后领取金币，并自动刷新下一份悬赏。"));
+  body.appendChild(el("p", "hint", "悬赏只计最后击杀者，或最近 30 秒造成过伤害且仍在线的参与者。仅在线组队可以共享怪物奖励，但不自动推进悬赏。完成后领取金币并刷新下一份。"));
   if (!bounty) {
     body.appendChild(el("p", "muted", "正在获取悬赏信息……"));
     return;
@@ -1196,6 +1218,7 @@ function renderHelp() {
   const body = $("modalBody");
   body.innerHTML = `
   <div class="help">
+    <div id="comfortPanel"></div>
     <h3>行走诊断</h3>
     <button class="btn" id="motionDiagToggle" aria-pressed="${motionDiag.enabled}">${motionDiag.enabled ? "关闭" : "开启"}本机诊断</button>
     <p class="hint">仅在本机显示最近五秒的帧率、长帧及世界更新间隔，不上传数据。请在持续走路时观察；站着不动时服务器可能不发更新，间隔不是网络延迟。</p>
@@ -1214,13 +1237,13 @@ function renderHelp() {
     <ul>
       <li>所有玩家在同一片大世界。晨风村是安全区（不会受伤）。</li>
       <li>神龛按 E 可回满生命/法力并设为存档点、点亮传送目的地；左下“传送”面板可在已点亮的神龛间传送。死亡后约 2 秒在存档点复活，<b>不掉落装备与金币</b>。</li>
-      <li>宝箱奖励每位玩家独立一份；Boss 全服共享血量，附近人数越多血量越高。参与击败 Boss 的玩家及在线队友都能拿到奖励。</li>
+      <li>宝箱奖励每位玩家独立一份；Boss 全服共享血量，附近人数越多血量越高。最近 30 秒造成过伤害且仍在线者、最后击杀者，以及他们在线的队友都能拿到 Boss 奖励；不看最后一击独占，也不要求全队都在首领房。普通怪金币与精英掉落沿用同一成员范围；首箱不共享。</li>
       <li>部分野怪是带词缀的精英：<b>狂暴</b>（残血后加速且伤害提高）、<b>壁垒</b>（青色护盾，脱战后恢复）、<b>唤群</b>（周期召唤小狼）。击败精英会掉落高级装备。</li>
       <li>遗迹弓手会远程放箭，注意走位或贴近；Boss 房间内的 <b>遗迹守卫·摩洛克</b> 分三阶段：二阶段起释放环形弹幕与扇形吐息，三阶段还会召唤援军。</li>
-      <li>Boss 技能前地面会出现<b>红圈或扇形预警</b>，内圈缩到边缘时命中；及时走出范围或用翻滚的无敌帧躲避。</li>
+      <li>Boss 技能前地面会出现<b>圆形＋叉号（重击），或扇形＋箭头（吐息）</b>，内圈由外向中心收缩，提示即将命中；以技能倒计时结束为准；及时走出范围或用翻滚的无敌帧躲避。</li>
       <li>宝箱与精英掉落的装备带<b>品质与随机词条</b>（精良/稀有/史诗），同一件装备可以有不同词条；装备可在背包消耗金币<b>强化</b>，最高 +5。法术不会重复获得，重复法术转为 50 金币。</li>
       <li>新法术：<b>连锁闪电</b>在多个敌人之间弹射，<b>霜爆</b>范围伤害并减速；<b>寒霜法杖</b>普攻自带减速。<b>风暴长弓</b>与遗迹弓手一样发射箭矢，伤害受距离影响。</li>
-      <li><b>悬赏</b>：点击左下“悬赏”查看当前目标，击败指定怪物推进进度（在线队友击杀也计入），完成后领取金币并刷新下一份悬赏。</li>
+      <li><b>悬赏</b>：点击左下“悬赏”查看当前目标，击败指定怪物推进进度（最后击杀者或近 30 秒造成过伤害且在线者才计数；仅在线组队不会推进悬赏），完成后领取金币并刷新下一份悬赏。</li>
     </ul>
     <h3>推荐冒险路线</h3>
     <ol>
@@ -1238,9 +1261,10 @@ function renderHelp() {
       <li><b>组队</b>：社交面板邀请在线玩家，最多 5 人，队伍共享 Boss 奖励（在线队友）；组队击败精英时，每多一名在线队员，所有在线队员额外获得 +20% 金币（最多 +60%）。</li>
       <li><b>交易</b>：需要靠近对方（同屏），双方放入物品与金币并各自确认后成交；修改报价会取消确认。</li>
       <li><b>拍卖行</b>：全服寄售，48 小时有效，成交扣 5% 手续费，可随时下架收回；面板下方可查看最近 20 条成交记录（买家、卖家、价格与卖家到账）。</li>
-      <li><b>决斗</b>：村外或竞技场向玩家发起，接受后即可互相造成伤害，死亡不会掉落装备；进入安全区会中止决斗。</li>
-      <li><b>竞技场积分</b>：决斗中击败对手，或在竞技场击败其他玩家，会按 Elo 规则（初始 1000 分）结算积分并计入「社交」面板的排行榜。</li>
+      <li><b>决斗</b>：村外或竞技场向玩家发起，接受后即可互相造成伤害，死亡不会掉落装备；友好切磋须在竞技场外明确接受，不记积分及胜负场；前往竞技场会中止切磋，进入安全区会中止两种对战。</li>
+      <li><b>竞技场积分</b>：计分决斗中击败对手，或在竞技场击败其他玩家，按 Elo 规则（初始 1000 分）结算积分并计入「社交」面板的排行榜。</li>
     </ul>
   </div>`;
+  bindComfort($("comfortPanel"));
   $("motionDiagToggle").onclick = () => { motionDiag.set(!motionDiag.enabled); renderHelp(); };
 }
