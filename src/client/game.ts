@@ -56,6 +56,10 @@ interface ProjView {
 
 const FONT = "'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif";
 
+// 用物理键位（e.code）而不是 keyCode：中文输入法/键盘布局下字母键的 key 可能是 Process。
+const MOVE_CODES = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+const ACTION_CODES = new Set(["KeyJ", "KeyQ", "KeyE", "Space"]);
+
 export class GameScene extends Phaser.Scene {
   private players = new Map<string, PlayerView>();
   private enemies = new Map<string, EnemyView>();
@@ -64,7 +68,8 @@ export class GameScene extends Phaser.Scene {
   private vineSprites: Phaser.GameObjects.Image[] = [];
   private boulderSprite?: Phaser.GameObjects.Image;
   private local?: PlayerView;
-  private keys: any = {};
+  private held = new Set<string>();
+  private actionQueue = new Set<string>();
   private bars!: Phaser.GameObjects.Graphics;
   private hint!: Phaser.GameObjects.Text;
   private aimDot!: Phaser.GameObjects.Ellipse;
@@ -78,6 +83,26 @@ export class GameScene extends Phaser.Scene {
   constructor() {
     super("game");
   }
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    if (!bridge.enabled) return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    if (MOVE_CODES.has(e.code)) this.held.add(e.code);
+    else if (ACTION_CODES.has(e.code)) {
+      if (!e.repeat) this.actionQueue.add(e.code);
+    } else return;
+    e.preventDefault();
+  };
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    this.held.delete(e.code);
+  };
+
+  private clearKeys = () => {
+    this.held.clear();
+    this.actionQueue.clear();
+  };
 
   create() {
     bridge.scene = this;
@@ -103,7 +128,15 @@ export class GameScene extends Phaser.Scene {
       stroke: "#000000", strokeThickness: 3, align: "center",
     }).setOrigin(0.5, 1).setDepth(5600).setVisible(false);
 
-    this.keys = this.input.keyboard!.addKeys("W,A,S,D,UP,DOWN,LEFT,RIGHT,J,Q,E,SPACE") as any;
+    window.addEventListener("keydown", this.onKeyDown);
+    window.addEventListener("keyup", this.onKeyUp);
+    window.addEventListener("blur", this.clearKeys);
+    this.events.once("shutdown", () => {
+      window.removeEventListener("keydown", this.onKeyDown);
+      window.removeEventListener("keyup", this.onKeyUp);
+      window.removeEventListener("blur", this.clearKeys);
+      this.clearKeys();
+    });
     this.input.mouse?.disableContextMenu();
     this.input.on("pointerdown", (pointer: Phaser.Input.Pointer) => {
       if (!bridge.enabled || !this.local || this.local.data.dead) return;
@@ -541,13 +574,13 @@ export class GameScene extends Phaser.Scene {
     }
 
     // 发送输入
-    const k = this.keys;
+    const h = this.held;
     const pad = bridge.pad;
     const keys = {
-      up: !!k.W?.isDown || !!k.UP?.isDown || pad.up,
-      down: !!k.S?.isDown || !!k.DOWN?.isDown || pad.down,
-      left: !!k.A?.isDown || !!k.LEFT?.isDown || pad.left,
-      right: !!k.D?.isDown || !!k.RIGHT?.isDown || pad.right,
+      up: h.has("KeyW") || h.has("ArrowUp") || pad.up,
+      down: h.has("KeyS") || h.has("ArrowDown") || pad.down,
+      left: h.has("KeyA") || h.has("ArrowLeft") || pad.left,
+      right: h.has("KeyD") || h.has("ArrowRight") || pad.right,
     };
     if (local) {
       if (bridge.enabled) {
@@ -561,10 +594,10 @@ export class GameScene extends Phaser.Scene {
           this.sentDisabled = false;
         }
         if (!local.data.dead) {
-          if (Phaser.Input.Keyboard.JustDown(k.J)) bridge.send({ t: "attack", aim });
-          if (Phaser.Input.Keyboard.JustDown(k.Q)) bridge.send({ t: "cast", aim });
-          if (Phaser.Input.Keyboard.JustDown(k.SPACE)) bridge.send({ t: "dash", aim });
-          if (Phaser.Input.Keyboard.JustDown(k.E)) bridge.send({ t: "interact" });
+          if (this.actionQueue.has("KeyJ")) bridge.send({ t: "attack", aim });
+          if (this.actionQueue.has("KeyQ")) bridge.send({ t: "cast", aim });
+          if (this.actionQueue.has("Space")) bridge.send({ t: "dash", aim });
+          if (this.actionQueue.has("KeyE")) bridge.send({ t: "interact" });
         }
       } else if (!this.sentDisabled) {
         bridge.send({ t: "input", keys: { up: false, down: false, left: false, right: false }, aim });
@@ -572,14 +605,8 @@ export class GameScene extends Phaser.Scene {
         this.inputAccum = 0;
         this.lastKeySig = "";
       }
-      if (!bridge.enabled) {
-        // 聊天/面板打开期间消费掉按键，避免关闭面板瞬间误触发动作
-        Phaser.Input.Keyboard.JustDown(k.J);
-        Phaser.Input.Keyboard.JustDown(k.Q);
-        Phaser.Input.Keyboard.JustDown(k.SPACE);
-        Phaser.Input.Keyboard.JustDown(k.E);
-      }
     }
+    this.actionQueue.clear();
     // 平滑玩家
     for (const v of this.players.values()) {
       const isLocal = v === this.local;
