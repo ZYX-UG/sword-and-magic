@@ -200,6 +200,7 @@ interface Telegraph {
   radius: number;
   arc: number;
   aim: number;
+  startAt: number;
   hitAt: number;
   dmg: number;
 }
@@ -384,7 +385,7 @@ export class World extends DurableObject {
     p.keys = neutral(); p.inputUntil = 0; p.moveQ = p.moveAt = undefined;
     const flags = this.flags;
     this.sendRaw(server, {
-      t: "welcome", heartbeat: true, you: name, now: Date.now(), flags, opened: p.opened,
+      t: "welcome", combatTiming: 1, heartbeat: true, you: name, now: Date.now(), flags, opened: p.opened,
       inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
       stats: p.stats, checkpoint: p.checkpoint, bossKills: p.bossKills,
       bossClears: p.bossClears, waygates: p.waygates,
@@ -788,6 +789,9 @@ export class World extends DurableObject {
       projectiles: this.projectiles.map((pr) => ({
         id: pr.id, kind: pr.kind, x: Math.round(pr.x), y: Math.round(pr.y), enemy: pr.enemy,
       })),
+      // A late join/reconnect receives persistent warnings, not stale bursts or damage.
+      ...(this.telegraphs.length ? { warnings: this.telegraphs.map(({id, enemyId, skill,x,y,radius,arc,aim,startAt,hitAt}) =>
+        ({id, enemy:enemyId, skill,x,y,radius,arc,aim,startAt,hitAt})) } : {}),
       flags: this.flags,
     };
   }
@@ -1059,8 +1063,8 @@ export class World extends DurableObject {
 
   private startTelegraph(e: Enemy, skill: Telegraph["skill"], x: number, y: number, radius: number, arc: number, aim: number, dmg: number, now: number, castMs: number) {
     const id = this.tgSeq++;
-    this.telegraphs.push({ id, enemyId: e.id, skill, x, y, radius, arc, aim, hitAt: now + castMs, dmg });
-    this.broadcast({ t: "fx", kind: "telegraph", id, enemy: e.id, skill, x, y, radius, arc, aim, dur: castMs });
+    this.telegraphs.push({ id, enemyId: e.id, skill, x, y, radius, arc, aim, startAt: now, hitAt: now + castMs, dmg });
+    this.broadcast({ t: "fx", kind: "telegraph", id, enemy: e.id, skill, x, y, radius, arc, aim, dur: castMs, startAt: now, hitAt: now + castMs });
   }
 
   private cancelTelegraphs(enemyId: string) {
@@ -1075,7 +1079,7 @@ export class World extends DurableObject {
     const keep: Telegraph[] = [];
     for (const tg of this.telegraphs) {
       if (now < tg.hitAt) { keep.push(tg); continue; }
-      this.broadcast({ t: "fx", kind: "telegraphBurst", id: tg.id, skill: tg.skill, x: tg.x, y: tg.y, radius: tg.radius, arc: tg.arc, aim: tg.aim });
+      this.broadcast({ t: "fx", kind: "telegraphBurst", at: now, id: tg.id, skill: tg.skill, x: tg.x, y: tg.y, radius: tg.radius, arc: tg.arc, aim: tg.aim });
       const owner = this.enemies.find((e) => e.id === tg.enemyId);
       if (!owner || owner.dead) continue;
       for (const p of [...this.players.values()]) {
@@ -1570,10 +1574,10 @@ export class World extends DurableObject {
       }
       case "attack":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
-        this.tryAttack(p, now); break;
+        this.tryAttack(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined); break;
       case "cast":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
-        this.tryCast(p, now); break;
+        this.tryCast(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined); break;
       case "dash":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
         this.tryDash(p, now); break;
@@ -1592,13 +1596,13 @@ export class World extends DurableObject {
     }
   }
 
-  private tryAttack(p: P, now: number) {
+  private tryAttack(p: P, now: number, aid?: number) {
     if (p.dead || now < p.nextAttack) return;
     const w = this.equippedDef(p, "weapon");
     const st = p.stats;
     const range = st.range, arc = st.arc, dmg = st.dmg;
     p.nextAttack = now + st.cd * 1000;
-    this.broadcast({ t: "fx", kind: "swing", user: p.name, x: p.x, y: p.y, aim: p.aim, weapon: w?.id ?? "fist", range });
+    this.broadcast({ t: "fx", kind: "swing", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, aim: p.aim, weapon: w?.id ?? "fist", range });
     // 巨剑击碎巨岩
     if (st.breaksCrack && !this.flags.boulder) {
       const cx = (CRACK_TILE.tx + 0.5) * TILE, cy = (CRACK_TILE.ty + 0.5) * TILE;
@@ -1636,7 +1640,7 @@ export class World extends DurableObject {
     }
   }
 
-  private tryCast(p: P, now: number) {
+  private tryCast(p: P, now: number, aid?: number) {
     if (p.dead) return;
     const def = this.equippedDef(p, "spell");
     if (!def?.spell) { this.toast(p.name, "尚未装备法术。打开背包装备一个法术。"); return; }
@@ -1650,11 +1654,11 @@ export class World extends DurableObject {
     const power = sp.power * p.stats.spellPower;
     if (sp.type === "fireball") {
       this.spawnProjectile(p.name, "fireball", p.x + Math.cos(p.aim) * 18, p.y + Math.sin(p.aim) * 18, p.aim, 370, power, p.stats.crit, false, 1.9, 8);
-      this.broadcast({ t: "fx", kind: "cast", user: p.name, spell: "fireball", x: p.x, y: p.y, aim: p.aim });
+      this.broadcast({ t: "fx", kind: "cast", ...(aid ? { aid, at: now } : {}), user: p.name, spell: "fireball", x: p.x, y: p.y, aim: p.aim });
     } else if (sp.type === "heal") {
       const healed = Math.min(p.stats.maxHp - p.hp, power);
       p.hp += healed;
-      this.broadcast({ t: "fx", kind: "heal", user: p.name, x: p.x, y: p.y, amount: Math.round(healed) });
+      this.broadcast({ t: "fx", kind: "heal", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, amount: Math.round(healed) });
     } else if (sp.type === "blink") {
       const dist = power;
       let moved = false;
@@ -1664,7 +1668,7 @@ export class World extends DurableObject {
         if (canStand(nx, ny, 9, this.flags)) {
           const fx = p.x, fy = p.y;
           p.x = nx; p.y = ny; p.invulnUntil = Math.max(p.invulnUntil, now + 180);
-          this.broadcast({ t: "fx", kind: "blink", user: p.name, x: fx, y: fy, x2: nx, y2: ny });
+          this.broadcast({ t: "fx", kind: "blink", ...(aid ? { aid, at: now } : {}), user: p.name, x: fx, y: fy, x2: nx, y2: ny });
           moved = true;
           break;
         }
@@ -1695,7 +1699,7 @@ export class World extends DurableObject {
         this.toast(p.name, "范围内没有可弹射的敌人");
         return;
       }
-      this.broadcast({ t: "fx", kind: "chain", user: p.name, points });
+      this.broadcast({ t: "fx", kind: "chain", ...(aid ? { aid, at: now } : {}), user: p.name, points });
     } else if (sp.type === "nova") {
       const radius = sp.radius ?? 130;
       for (const e of [...this.enemies]) {
@@ -1705,7 +1709,7 @@ export class World extends DurableObject {
         this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy");
         if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);
       }
-      this.broadcast({ t: "fx", kind: "novaSpell", user: p.name, x: p.x, y: p.y, radius });
+      this.broadcast({ t: "fx", kind: "novaSpell", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, radius });
     }
   }
 

@@ -11,6 +11,7 @@ import { sfx } from "./audio";
 import { touchLayout } from "./touch";
 import { WalkPreview } from "./walk-preview";
 import { WalkReplay } from "./walk-replay";
+import { combatClock, RemoteTrack, ActionLedger, type ActionKind } from "./combat-timeline";
 import { motionDiag } from "./motion-diagnostics";
 
 export interface GameBridge {
@@ -20,6 +21,9 @@ export interface GameBridge {
   localName: string | null;
   enabled: boolean;
   walkSpeed: number;
+  combatTiming: boolean;
+  weaponCd: number;
+  spellId: string | null;
   opened: string[];
   flags: WorldFlags;
   snapshot: any | null;
@@ -32,7 +36,7 @@ export const bridge: GameBridge = {
   send: () => {},
   localName: null,
   enabled: false,
-  walkSpeed: 0,
+  walkSpeed: 0, combatTiming: false, weaponCd: 0.5, spellId: null,
   opened: [],
   flags: defaultFlags(),
   snapshot: null,
@@ -53,6 +57,7 @@ interface PlayerView {
   py: number;
   actionUntil: number;
   hurtUntil: number;
+  track: RemoteTrack;
   prevHp: number;
   tx: number;
   ty: number;
@@ -70,6 +75,7 @@ interface EnemyView {
   py: number;
   actionUntil: number;
   hurtUntil: number;
+  track: RemoteTrack;
   prevHp: number;
   tx: number;
   ty: number;
@@ -88,6 +94,8 @@ interface TelegraphView {
   start: number;
   dur: number;
   burstAt: number;
+  hitAt?: number;
+  startAt?: number;
 }
 
 const AFFIX_NAMES: Record<string, string> = { berserk: "狂暴", shield: "壁垒", summoner: "唤群" };
@@ -114,6 +122,8 @@ function dirFromVector(dx: number, dy: number, fallback: Dir): Dir {
 }
 
 interface ProjView {
+  bornAt:number; retireAt?:number;
+  track: RemoteTrack;
   sprite: Phaser.GameObjects.Image;
   tx: number;
   ty: number;
@@ -151,6 +161,7 @@ export class GameScene extends Phaser.Scene {
   private walkPreview = new WalkPreview();
   private replay = new WalkReplay();
   private lastLocalServerTime = 0;
+  private actions = new ActionLedger();
   private suspendWalk(now: number, ms = 0) {
     this.walkPreview.suspend(now, ms);
     this.replay.suspend(now, ms);
@@ -181,8 +192,24 @@ export class GameScene extends Phaser.Scene {
     if (bridge.enabled && this.local && !this.local.data.dead)
       this.actionQueue.add(({ attack: "KeyJ", cast: "KeyQ", dash: "Space", interact: "KeyE" })[kind]);
   }
+  // Predict only a brief wind-up. Never predict a hit, mana change, heal,
+  // teleport, authoritative cast effect or economy outcome. Keep sending the
+  // original intent when local UI knowledge is stale; the server decides.
+  private requestAction(kind: ActionKind, aim: number) {
+    const v = this.local;
+    const sp = bridge.spellId ? ITEMS[bridge.spellId]?.spell : undefined;
+    const legal = v && !v.data.dead && (kind === "attack" || sp && v.data.mp >= sp.cost &&
+      !(sp.type === "heal" && v.data.hp >= v.data.maxHp - 0.5));
+    const aid = bridge.combatTiming && legal ?
+      this.actions.begin(kind, performance.now(), 1000 * (kind === "attack" ? bridge.weaponCd : sp!.cd)) : undefined;
+    if (aid && v) v.actionUntil = this.time.now + (kind === "attack" ? 170 : 220);
+    bridge.send({ t: kind, aim, ...(aid ? { aid } : {}) });
+  }
   private cadence = new InputCadence();
-  resetInputSession() { this.cadence.reset(); this.replay.reset(); this.lastLocalServerTime = 0; this.suspendWalk(performance.now(), 100); }
+  resetInputSession() {
+    this.actions.reset(); this.telegraphs.clear();
+    for (const views of [this.players, this.enemies, this.projectiles]) for (const v of views.values()) v.track.reset();
+    this.cadence.reset(); this.replay.reset(); this.lastLocalServerTime = 0; this.suspendWalk(performance.now(), 100); }
   private sendInput(keys: MoveKeys, aim: number) {
     const now = performance.now();
     if (this.cadence.take(keys, aim, now)) {
@@ -274,8 +301,7 @@ export class GameScene extends Phaser.Scene {
         this.facingByTouch = true;
         return;
       }
-      if (pointer.button === 2) bridge.send({ t: "cast", aim: this.aim });
-      else bridge.send({ t: "attack", aim: this.aim });
+      this.requestAction(pointer.button === 2 ? "cast" : "attack", this.aim);
     });
 
     const cam = this.cameras.main;
@@ -472,6 +498,7 @@ export class GameScene extends Phaser.Scene {
   applySnapshot(s: any) {
     bridge.snapshot = s;
     if (!s) return;
+    if (Array.isArray(s.warnings) || bridge.combatTiming) this.syncWarnings(s.warnings ?? []);
     const cam = this.cameras.main;
     for (const ps of s.players || []) {
       const isLocal = ps.name === bridge.localName;
@@ -486,7 +513,7 @@ export class GameScene extends Phaser.Scene {
         }).setOrigin(0.5, 1).setDepth(5600);
         v = {
           name: ps.name, sprite, label, base, dir: "down", animT: Math.random() * 2, moving: false,
-          px: ps.x, py: ps.y, actionUntil: 0, hurtUntil: 0, prevHp: ps.hp, tx: ps.x, ty: ps.y, data: ps,
+          px: ps.x, py: ps.y, actionUntil: 0, hurtUntil: 0, track: new RemoteTrack(), prevHp: ps.hp, tx: ps.x, ty: ps.y, data: ps,
         };
         this.players.set(ps.name, v);
         if (isLocal) this.upgradeLocal(v);
@@ -507,6 +534,7 @@ export class GameScene extends Phaser.Scene {
           v.sprite.setPosition(ps.x, ps.y);
         }
       }
+      if (!isLocal) v.track.add(s.now, ps.x, ps.y, wasDead !== !!ps.dead);
       if (ps.hp < v.prevHp && !ps.dead) v.hurtUntil = this.time.now + 160;
       v.prevHp = ps.hp;
       v.data = ps;
@@ -541,13 +569,14 @@ export class GameScene extends Phaser.Scene {
         }
         e = {
           sprite, label, base, dir: "down", animT: Math.random() * 2, moving: false, px: es.x, py: es.y,
-          actionUntil: 0, hurtUntil: 0, prevHp: es.hp, tx: es.x, ty: es.y, data: es,
+          actionUntil: 0, hurtUntil: 0, track: new RemoteTrack(), prevHp: es.hp, tx: es.x, ty: es.y, data: es,
         };
         this.enemies.set(es.id, e);
       }
       if (e.data.dead && !es.dead) {
         e.sprite.setPosition(es.x, es.y);
       }
+      e.track.add(s.now,es.x,es.y,!!e.data.dead !== !!es.dead);
       if (es.hp < e.prevHp && !es.dead) e.hurtUntil = this.time.now + 140;
       e.prevHp = es.hp;
       e.data = es;
@@ -568,17 +597,17 @@ export class GameScene extends Phaser.Scene {
         const texKey = this.textures.exists(pr.kind) ? pr.kind : "bolt";
         const sprite = this.add.image(pr.x, pr.y, texKey).setDepth(4500);
         if (pr.kind !== "arrow") sprite.setBlendMode(Phaser.BlendModes.ADD);
-        p = { sprite, tx: pr.x, ty: pr.y, kind: pr.kind };
+        p = { sprite, bornAt:s.now, track: new RemoteTrack(), tx: pr.x, ty: pr.y, kind: pr.kind };
         this.projectiles.set(pr.id, p);
       }
+      p.retireAt=undefined; p.track.add(s.now,pr.x,pr.y);
       p.kind = pr.kind;
       p.tx = pr.x;
       p.ty = pr.y;
     }
     for (const [id, p] of [...this.projectiles]) {
       if (aliveProj.has(id)) continue;
-      p.sprite.destroy();
-      this.projectiles.delete(id);
+      p.retireAt ??= s.now;
     }
   }
 
@@ -628,13 +657,44 @@ export class GameScene extends Phaser.Scene {
     this.cameras.main.shake(110, 0.006);
   }
 
+  private putWarning(m: any) {
+    const absolute = Number.isFinite(m.startAt) && Number.isFinite(m.hitAt) && m.hitAt > m.startAt;
+    if (!Number.isSafeInteger(m.id)) return;
+    if (absolute && combatClock.serverNow(performance.now()) >= m.hitAt) {
+      this.telegraphs.delete(m.id); return;
+    }
+    const existing = this.telegraphs.get(m.id);
+    if (existing && existing.hitAt === m.hitAt) return;
+    this.telegraphs.set(m.id, {
+      x:m.x, y:m.y, radius:m.radius, arc:m.arc ?? 0, aim:m.aim ?? 0, skill:m.skill,
+      start:this.time.now, dur:absolute ? m.hitAt - m.startAt : m.dur, burstAt:0,
+      ...(absolute ? {startAt:m.startAt, hitAt:m.hitAt} : {}),
+    });
+  }
+  private syncWarnings(list: any[]) {
+    const live = new Set<number>();
+    for (const w of list) { live.add(w.id); this.putWarning(w); }
+    for (const [id,t] of this.telegraphs) if (!live.has(id) && !t.burstAt) this.telegraphs.delete(id);
+  }
   playFx(m: any) {
     const localName = bridge.localName;
+    const kind = m.kind === "swing" ? "attack" : ["cast","heal","blink","chain","novaSpell"].includes(m.kind) ? "cast" : null;
+    const started = kind && m.user === localName ? this.actions.confirm(m.aid,kind) : undefined;
+    const predicted = started !== undefined;
+    if (predicted && Number.isFinite(m.at)) {
+      const clock = performance.now(); combatClock.roundTrip(clock - started!); combatClock.observe(m.at,clock);
+    }
+    if ((m.kind === "travel" || m.kind === "blink") && m.user !== localName) {
+      const v = this.players.get(m.user);
+      if (v && Number.isFinite(m.x2) && Number.isFinite(m.y2)) {
+        v.track.reset(); v.sprite.setPosition(m.x2,m.y2); v.tx=m.x2; v.ty=m.y2;
+      }
+    }
     try {
       switch (m.kind) {
         case "swing": {
           const swinger = this.players.get(m.user);
-          if (swinger) swinger.actionUntil = this.time.now + 170;
+          if (swinger && !predicted) swinger.actionUntil = this.time.now + 170;
           const def: any = ITEMS[m.weapon];
           const color = def?.color ? parseInt(def.color.slice(1), 16) : 0xffffff;
           const projectileWeapon = def?.projectile === "bolt" || def?.projectile === "arrow";
@@ -732,10 +792,7 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "telegraph": {
-          this.telegraphs.set(m.id, {
-            x: m.x, y: m.y, radius: m.radius, arc: m.arc ?? 0, aim: m.aim ?? 0,
-            skill: m.skill, start: this.time.now, dur: m.dur, burstAt: 0,
-          });
+          this.putWarning(m);
           break;
         }
         case "telegraphCancel": {
@@ -744,12 +801,14 @@ export class GameScene extends Phaser.Scene {
         }
         case "telegraphBurst": {
           const tg = this.telegraphs.get(m.id);
-          if (tg) { tg.burstAt = this.time.now; tg.dur = 0; }
+          if (tg && (!Number.isFinite(m.at) || combatClock.serverNow(performance.now()) - m.at < 220)) {
+            tg.burstAt = this.time.now; tg.dur = 0;
+          } else this.telegraphs.delete(m.id);
           break;
         }
         case "cast": {
           const caster = this.players.get(m.user);
-          if (caster) caster.actionUntil = this.time.now + 220;
+          if (caster && !predicted) caster.actionUntil = this.time.now + 220;
           this.burst(m.x + Math.cos(m.aim) * 18, m.y - 8 + Math.sin(m.aim) * 18, 0xff9a3d, 10, 90);
           sfx.play("cast");
           break;
@@ -764,7 +823,7 @@ export class GameScene extends Phaser.Scene {
         }
         case "heal": {
           const healer = this.players.get(m.user);
-          if (healer) healer.actionUntil = this.time.now + 200;
+          if (healer && !predicted) healer.actionUntil = this.time.now + 200;
           this.floatText(m.x, m.y - 28, `+${m.amount}`, "#7dffb2", 17);
           this.burst(m.x, m.y - 8, 0x7dffb2, 16, 70);
           sfx.play("heal");
@@ -918,8 +977,8 @@ export class GameScene extends Phaser.Scene {
         this.sendInput(keys, aim);
         this.sentDisabled = false;
         if (!local.data.dead) {
-          if (this.actionQueue.has("KeyJ")) bridge.send({ t: "attack", aim });
-          if (this.actionQueue.has("KeyQ")) bridge.send({ t: "cast", aim });
+          if (this.actionQueue.has("KeyJ")) this.requestAction("attack", aim);
+          if (this.actionQueue.has("KeyQ")) this.requestAction("cast", aim);
           if (this.actionQueue.has("Space")) { this.suspendWalk(performance.now(), 220); bridge.send({ t: "dash", aim }); }
           if (this.actionQueue.has("KeyE")) bridge.send({ t: "interact" });
         }
@@ -932,6 +991,7 @@ export class GameScene extends Phaser.Scene {
     }
     this.actionQueue.clear();
     const now = this.time.now;
+    const renderAt = combatClock.renderTime(performance.now());
     // 平滑玩家
     for (const v of this.players.values()) {
       const isLocal = v === this.local;
@@ -946,7 +1006,7 @@ export class GameScene extends Phaser.Scene {
         preview = this.walkPreview.step(v.sprite, v.tx, v.ty, this.stickX, this.stickY,
           bridge.walkSpeed, dt, frameAt, this.stand, replayed);
       }
-      if (!preview) {
+      if (!preview && (isLocal || !v.track.draw(v.sprite, renderAt))) {
         v.sprite.x += (v.tx - v.sprite.x) * f;
         v.sprite.y += (v.ty - v.sprite.y) * f;
       }
@@ -991,8 +1051,10 @@ export class GameScene extends Phaser.Scene {
       e.sprite.setVisible(true);
       e.label?.setVisible(true);
       const f = 1 - Math.exp(-dt * (e.data.isBoss ? 11 : 12));
-      e.sprite.x += (e.tx - e.sprite.x) * f;
-      e.sprite.y += (e.ty - e.sprite.y) * f;
+      if (!e.track.draw(e.sprite,renderAt)) {
+        e.sprite.x += (e.tx - e.sprite.x) * f;
+        e.sprite.y += (e.ty - e.sprite.y) * f;
+      }
       const mdx = e.sprite.x - e.px;
       const mdy = e.sprite.y - e.py;
       e.px = e.sprite.x;
@@ -1019,12 +1081,19 @@ export class GameScene extends Phaser.Scene {
     }
 
     // 平滑投射物
-    for (const p of this.projectiles.values()) {
+    for (const [id,p] of this.projectiles) {
+      if (p.retireAt !== undefined && renderAt >= p.retireAt) {
+        p.sprite.destroy(); this.projectiles.delete(id); continue;
+      }
+      p.sprite.setVisible(!Number.isFinite(renderAt) || renderAt >= p.bornAt);
       const f = 1 - Math.exp(-dt * 30);
-      p.sprite.x += (p.tx - p.sprite.x) * f;
-      p.sprite.y += (p.ty - p.sprite.y) * f;
-      if (p.kind === "arrow" && Math.hypot(p.tx - p.sprite.x, p.ty - p.sprite.y) > 0.5) {
-        p.sprite.setRotation(Math.atan2(p.ty - p.sprite.y, p.tx - p.sprite.x));
+      const prevX=p.sprite.x, prevY=p.sprite.y;
+      if (!p.track.draw(p.sprite,renderAt)) {
+        p.sprite.x += (p.tx - p.sprite.x) * f;
+        p.sprite.y += (p.ty - p.sprite.y) * f;
+      }
+      if (p.kind === "arrow" && Math.hypot(p.sprite.x-prevX, p.sprite.y-prevY) > 0.5) {
+        p.sprite.setRotation(Math.atan2(p.sprite.y-prevY, p.sprite.x-prevX));
       }
     }
 
@@ -1048,7 +1117,10 @@ export class GameScene extends Phaser.Scene {
         }
         continue;
       }
-      const progress = Math.min(1, Math.max(0, (now - t.start) / Math.max(1, t.dur)));
+      const elapsed = t.hitAt !== undefined ? combatClock.serverNow(performance.now()) - t.startAt! : now - t.start;
+      // Never restart or leave a stale full-duration danger marker on screen.
+      if (elapsed >= t.dur) { if (elapsed > t.dur+300) this.telegraphs.delete(id); continue; }
+      const progress = Math.min(1, Math.max(0, elapsed / Math.max(1,t.dur)));
       const remaining = 1 - progress;
       const color = t.skill === "breath" ? 0xff5a7a : 0xff7a3d;
       if (t.skill === "breath") {
