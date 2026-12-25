@@ -52,6 +52,10 @@ try:
         page.set_viewport_size({"width":844,"height":390});page.wait_for_timeout(250)
         if page.locator("#chatBox").is_visible(): page.locator("#chatClose").tap()
         page.locator("#menuToggle").tap();expect(page.locator("#partyHud")).to_contain_text("5/5");page.screenshot(path=out/"04-five-party-map-landscape.png")
+        page.locator("#markDanger").tap()
+        page.wait_for_function("""() => {const box=document.getElementById('minimapCanvas').getBoundingClientRect();return box.top>=0 && box.bottom<=innerHeight}""")
+        page.locator("#minimapCanvas").tap(position={"x":120,"y":60})
+        expect(page.locator("#toasts")).to_contain_text("危险点")
         assert not errors,errors
         browser.close();print("PASS mobile: real UI invitations, 5/5 HUD, map tap, 2 private marker kinds, channel, IME and portrait/landscape")
 finally:

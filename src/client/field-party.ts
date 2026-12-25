@@ -53,7 +53,12 @@ export function createFieldParty(
     button("channelWorld").onclick = () => select("world");
     button("channelParty").onclick = () => select("party");
     for (const [id, kind] of [["markGather", "gather"], ["markDanger", "danger"]] as const)
-      button(id).onclick = () => { pick = pick === kind ? null : kind; controls(); };
+      button(id).onclick = () => {
+        pick = pick === kind ? null : kind; controls();
+        if (pick && matchMedia("(pointer: coarse)").matches) {
+          requestAnimationFrame(() => { if (pick) node("minimapCanvas").scrollIntoView({ block:"nearest", inline:"nearest" }); });
+        }
+      };
     button("markSelf").onclick = () => place();
     button("markCancel").onclick = cancelPick;
     const cv = node("minimapCanvas");

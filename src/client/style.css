@@ -281,6 +281,7 @@
   #chatChannels { grid-column:1/-1; margin:0 }
   #chatChannels .btn, #partyMapTools .btn { min-height:44px; min-width:44px }
   .mark-buttons { flex-wrap:wrap; justify-content:center }
-  #minimap.mark-picking { grid-column:1/-1; grid-row:auto; justify-self:start }
+  #minimap.mark-picking { grid-column:1/-1; grid-row:3; justify-self:start }
+  #minimap.mark-picking ~ :is(#questHint,#partyHud) { display:none }
   #minimap.mark-picking canvas { width:144px; height:168px }
 }
