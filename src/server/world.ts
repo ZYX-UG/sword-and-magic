@@ -1,11 +1,37 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   MAP, MAP_W, MAP_H, TILE, T, SPAWN_POS, SHRINE_POS, CHEST_POS, ENEMY_SPAWNS,
-  VINE_TILES, CRACK_TILE, canStand, isSolidAt, tileAt, inVillage, inArena, inBossRoom, WorldFlags,
+  VINE_TILES, CRACK_TILE, canStand, isSolidAt, tileAt, inVillage, inArena, inBossRoom, inBossArea,
+  SHRINES, SHRINE_POS_LIST, SEALS, SEAL_POS, TOTEM_POS, MIRE_GATE, CAVE_GATE, WorldFlags,
+  type EnemyType, type Affix,
 } from "../shared/map";
 import {
   ITEMS, ItemInstance, Equipment, EquipSlot, DerivedStats, deriveStats, STARTER_ITEMS, itemName, ItemDef,
+  QUALITY_NAMES, MAX_PLUS, affixText, rollQuality, rollAffixes, enhanceCost,
+  CHEST_LOOT, ELITE_POOLS, BOSS_REPEAT_POOL,
 } from "../shared/items";
+
+interface BountyState {
+  index: number;
+  type: string;
+  need: number;
+  have: number;
+  gold: number;
+}
+
+const BOUNTY_CYCLE: { type: string; need: number; gold: number }[] = [
+  { type: "slime", need: 4, gold: 35 },
+  { type: "wolf", need: 3, gold: 50 },
+  { type: "skeleton", need: 3, gold: 60 },
+  { type: "archer", need: 2, gold: 70 },
+  { type: "troll", need: 1, gold: 100 },
+  { type: "boss", need: 1, gold: 180 },
+];
+
+function makeBounty(index: number): BountyState {
+  const def = BOUNTY_CYCLE[((index % BOUNTY_CYCLE.length) + BOUNTY_CYCLE.length) % BOUNTY_CYCLE.length];
+  return { index: index % BOUNTY_CYCLE.length, type: def.type, need: def.need, have: 0, gold: def.gold };
+}
 
 interface PlayerData {
   x: number;
@@ -16,6 +42,9 @@ interface PlayerData {
   opened: string[];
   checkpoint: { x: number; y: number };
   bossKills: number;
+  bossClears: string[];
+  waygates: string[];
+  bounty?: BountyState;
 }
 
 interface P extends PlayerData {
@@ -51,14 +80,45 @@ interface EnemyDef {
   respawn: number;
   gold: [number, number];
   radius: number;
+  ranged?: boolean;
+  projectile?: Projectile["kind"];
+  isBoss?: boolean;
+  kit?: "moloch" | "mire" | "cave";
+  summonType?: EnemyType;
 }
 
 const ENEMY_DEFS: Record<string, EnemyDef> = {
   slime: { name: "森林史莱姆", maxHp: 34, speed: 70, dmg: 8, range: 28, cd: 1.4, aggro: 170, leash: 260, respawn: 12, gold: [3, 7], radius: 11 },
+  wolf: { name: "森林狼", maxHp: 46, speed: 118, dmg: 10, range: 30, cd: 1.05, aggro: 230, leash: 320, respawn: 14, gold: [5, 9], radius: 12, summonType: "wolf" },
   skeleton: { name: "遗迹骷髅兵", maxHp: 58, speed: 88, dmg: 12, range: 36, cd: 1.2, aggro: 210, leash: 300, respawn: 16, gold: [6, 11], radius: 12 },
+  archer: { name: "遗迹弓手", maxHp: 50, speed: 72, dmg: 13, range: 215, cd: 1.75, aggro: 290, leash: 340, respawn: 16, gold: [7, 12], radius: 12, ranged: true },
   troll: { name: "森林巨魔", maxHp: 260, speed: 64, dmg: 22, range: 46, cd: 1.9, aggro: 230, leash: 360, respawn: 45, gold: [35, 50], radius: 17 },
-  boss: { name: "遗迹守卫·摩洛克", maxHp: 900, speed: 78, dmg: 26, range: 60, cd: 1.7, aggro: 420, leash: 420, respawn: 180, gold: [50, 80], radius: 22 },
+  boss: { name: "遗迹守卫·摩洛克", maxHp: 900, speed: 78, dmg: 26, range: 60, cd: 1.7, aggro: 420, leash: 420, respawn: 180, gold: [50, 80], radius: 22, isBoss: true, kit: "moloch" },
+  miretoad: { name: "沼泽蟾蜍", maxHp: 92, speed: 68, dmg: 13, range: 225, cd: 1.9, aggro: 260, leash: 340, respawn: 20, gold: [9, 13], radius: 14, ranged: true, projectile: "orb", summonType: "miretoad" },
+  wisp: { name: "磷火", maxHp: 64, speed: 96, dmg: 12, range: 260, cd: 1.7, aggro: 290, leash: 340, respawn: 17, gold: [8, 12], radius: 12, ranged: true, projectile: "bolt", summonType: "wisp" },
+  mireboss: { name: "腐沼领主·格鲁姆", maxHp: 1150, speed: 74, dmg: 22, range: 64, cd: 1.6, aggro: 420, leash: 430, respawn: 240, gold: [60, 90], radius: 26, isBoss: true, kit: "mire", summonType: "wisp" },
+  bat: { name: "洞穴蝠", maxHp: 62, speed: 168, dmg: 11, range: 30, cd: 1.0, aggro: 240, leash: 320, respawn: 15, gold: [6, 10], radius: 11, summonType: "bat" },
+  golem: { name: "符文魔像", maxHp: 150, speed: 62, dmg: 19, range: 40, cd: 1.8, aggro: 230, leash: 300, respawn: 28, gold: [14, 20], radius: 16, summonType: "golem" },
+  caveboss: { name: "地脉守卫·泰坦", maxHp: 1450, speed: 82, dmg: 24, range: 66, cd: 1.65, aggro: 440, leash: 450, respawn: 300, gold: [80, 110], radius: 28, isBoss: true, kit: "cave", summonType: "golem" },
 };
+
+const AFFIX_NAMES: Record<Affix, string> = { berserk: "狂暴", shield: "壁垒", summoner: "唤群" };
+
+const BOSS_KITS: Record<string, { phases: [string, string]; adds: [EnemyType, EnemyType] }> = {
+  moloch: { phases: ["熔火核心", "终焉姿态"], adds: ["skeleton", "skeleton"] },
+  mire: { phases: ["毒沼沸腾", "万蟾朝宗"], adds: ["miretoad", "wisp"] },
+  cave: { phases: ["大地震颤", "地脉崩裂"], adds: ["bat", "golem"] },
+};
+
+function defaultFlags(): WorldFlags {
+  return { vines: false, boulder: false, mireGate: false, seal1: false, seal2: false, seal3: false, caveGate: false };
+}
+
+function enemyLabel(e: { type: string; affix: Affix | null; summonedBy?: string | null }) {
+  const def = ENEMY_DEFS[e.type];
+  if (e.summonedBy) return `${def?.name ?? e.type}（召唤）`;
+  return e.affix ? `${AFFIX_NAMES[e.affix]}·${def?.name ?? e.type}` : def?.name ?? e.type;
+}
 
 interface Enemy {
   id: string;
@@ -86,13 +146,32 @@ interface Enemy {
   bossScaled: boolean;
   nextSpecialAt: number;
   damagers: Map<string, number>;
+  affix: Affix | null;
+  elite: boolean;
+  summonedBy: string | null;
+  expiresAt: number;
+  shield: number;
+  maxShield: number;
+  shieldAt: number;
+  stunUntil: number;
+  aim: number;
+  nextSummonAt: number;
+  engaged: boolean;
+  phase: number;
+  slowUntil: number;
+  slowFactor: number;
+  castUntil: number;
+  nextSlamAt: number;
+  nextBreathAt: number;
+  nextOrbsAt: number;
+  nextAddsAt: number;
 }
 
 interface Projectile {
   id: number;
   owner: string;
   enemy: boolean;
-  kind: "bolt" | "fireball" | "orb";
+  kind: "bolt" | "fireball" | "orb" | "arrow" | "lightning" | "shard";
   x: number;
   y: number;
   vx: number;
@@ -101,6 +180,21 @@ interface Projectile {
   dmg: number;
   critChance: number;
   radius: number;
+  slow: number;
+  slowMs: number;
+}
+
+interface Telegraph {
+  id: number;
+  enemyId: string;
+  skill: "slam" | "breath";
+  x: number;
+  y: number;
+  radius: number;
+  arc: number;
+  aim: number;
+  hitAt: number;
+  dmg: number;
 }
 
 interface Party {
@@ -134,11 +228,13 @@ export class World extends DurableObject {
   private players = new Map<string, P>();
   private enemies: Enemy[] = [];
   private projectiles: Projectile[] = [];
-  private flags: WorldFlags = { vines: false, boulder: false };
+  private flags: WorldFlags = defaultFlags();
   private lastStep = 0;
   private lastSaveSweep = 0;
   private lastMarketSweep = 0;
   private lastCleanup = 0;
+  private telegraphs: Telegraph[] = [];
+  private tgSeq = 1;
   private parties = new Map<string, Party>();
   private partyInvites = new Map<string, { from: string; partyId: string; at: number }>();
   private tradeReqs = new Map<string, { from: string; at: number }>();
@@ -153,13 +249,17 @@ export class World extends DurableObject {
     sql.exec(`CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS players (username TEXT PRIMARY KEY, data TEXT NOT NULL)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS market (id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT NOT NULL, uid TEXT NOT NULL, item_id TEXT NOT NULL, price INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS market (id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT NOT NULL, uid TEXT NOT NULL, item_id TEXT NOT NULL, price INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, inst TEXT NOT NULL DEFAULT '{}')`);
+    try { sql.exec(`ALTER TABLE market ADD COLUMN inst TEXT NOT NULL DEFAULT '{}'`); } catch { /* column already exists */ }
     sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     try {
       const rows = sql.exec(`SELECT value FROM meta WHERE key='flags'`).toArray() as any[];
       if (rows[0]?.value) {
         const f = JSON.parse(rows[0].value);
-        this.flags = { vines: !!f.vines, boulder: !!f.boulder };
+        this.flags = {
+          vines: !!f.vines, boulder: !!f.boulder, mireGate: !!f.mireGate,
+          seal1: !!f.seal1, seal2: !!f.seal2, seal3: !!f.seal3, caveGate: !!f.caveGate,
+        };
       }
     } catch (e) {
       console.error("load flags failed", errMsg(e));
@@ -222,6 +322,7 @@ export class World extends DurableObject {
     return {
       x: SPAWN_POS.x, y: SPAWN_POS.y, inventory, equipped, gold: 30, opened: [],
       checkpoint: { x: SHRINE_POS.x, y: SHRINE_POS.y }, bossKills: 0,
+      bossClears: [], waygates: ["village"],
     };
   }
 
@@ -262,6 +363,7 @@ export class World extends DurableObject {
       t: "welcome", you: name, now: Date.now(), flags, opened: p.opened,
       inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
       stats: p.stats, checkpoint: p.checkpoint, bossKills: p.bossKills,
+      bossClears: p.bossClears, waygates: p.waygates,
     });
     this.sendRaw(server, this.syncPayload(p));
     this.sendRaw(server, { t: "marketList", listings: this.marketList() });
@@ -391,12 +493,7 @@ export class World extends DurableObject {
     } catch {
       return null;
     }
-    data.inventory ||= [];
-    data.equipped ||= {};
-    data.opened ||= [];
-    data.gold = Math.max(0, Math.floor(Number(data.gold) || 0));
-    data.checkpoint ||= { x: SHRINE_POS.x, y: SHRINE_POS.y };
-    data.bossKills ||= 0;
+    this.normalizeData(data);
     const stats = deriveStats(data.inventory, data.equipped);
     if (!Number.isFinite(data.x) || !Number.isFinite(data.y) || !canStand(data.x, data.y, 9, this.flags)) {
       data.x = SPAWN_POS.x;
@@ -409,6 +506,29 @@ export class World extends DurableObject {
       keys: { up: false, down: false, left: false, right: false },
       duelWith: null, tradeId: null, partyId: null,
     };
+  }
+
+  private normalizeData(data: PlayerData) {
+    data.inventory ||= [];
+    data.equipped ||= {};
+    data.opened ||= [];
+    data.gold = Math.max(0, Math.floor(Number(data.gold) || 0));
+    data.checkpoint ||= { x: SHRINE_POS.x, y: SHRINE_POS.y };
+    data.bossKills ||= 0;
+    data.bossClears ||= [];
+    if (!data.bossClears.length && data.bossKills > 0) data.bossClears.push("boss");
+    data.waygates ||= ["village"];
+    if (!data.waygates.length) data.waygates.push("village");
+    const b = data.bounty as any;
+    if (!b || typeof b.type !== "string" || !Number.isFinite(Number(b.need)) || !Number.isFinite(Number(b.gold))) {
+      data.bounty = makeBounty(Number(b?.index) || 0);
+    } else {
+      data.bounty = {
+        index: Number(b.index) || 0, type: b.type, need: Math.max(1, Math.floor(Number(b.need))),
+        have: Math.max(0, Math.min(Math.floor(Number(b.have) || 0), Math.floor(Number(b.need)))),
+        gold: Math.max(1, Math.floor(Number(b.gold))),
+      };
+    }
   }
 
   private getPlayer(name: string): P | null {
@@ -429,6 +549,7 @@ export class World extends DurableObject {
           x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
           inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
           opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
+          bossClears: p.bossClears, waygates: p.waygates,
         } satisfies PlayerData),
       );
     } catch (e) {
@@ -448,9 +569,7 @@ export class World extends DurableObject {
     if (!rows.length) return false;
     let data: PlayerData;
     try { data = JSON.parse(rows[0].data); } catch { return false; }
-    data.inventory ||= [];
-    data.equipped ||= {};
-    data.opened ||= [];
+    this.normalizeData(data);
     const r = fn(data);
     if (r === false) return false;
     this.ctx.storage.sql.exec(`UPDATE players SET data=? WHERE username=?`, JSON.stringify(data), name);
@@ -461,7 +580,8 @@ export class World extends DurableObject {
     return {
       t: "sync", inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
       opened: p.opened, stats: p.stats, hp: Math.round(p.hp), mp: Math.round(p.mp),
-      checkpoint: p.checkpoint, bossKills: p.bossKills, party: this.partyViewForPlayer(p),
+      checkpoint: p.checkpoint, bossKills: p.bossKills, bounty: p.bounty, party: this.partyViewForPlayer(p),
+      bossClears: p.bossClears, waygates: p.waygates,
     };
   }
 
@@ -482,12 +602,18 @@ export class World extends DurableObject {
       const def = ENEMY_DEFS[s.type];
       const x = s.tx * TILE + TILE / 2;
       const y = s.ty * TILE + TILE / 2;
+      const elite = !!s.affix;
+      const maxHp = Math.round(def.maxHp * (elite ? 1.25 : 1));
+      const maxShield = s.affix === "shield" ? Math.round(maxHp * 0.45) : 0;
       return {
         id: `${s.type}_${i}`, type: s.type, homeX: x, homeY: y, x, y,
-        maxHp: def.maxHp, hp: def.maxHp, speed: def.speed, dmg: def.dmg, range: def.range,
+        maxHp, hp: maxHp, speed: def.speed, dmg: Math.round(def.dmg * (elite ? 1.12 : 1)), range: def.range,
         cd: def.cd, aggro: def.aggro, leash: def.leash, respawn: def.respawn, gold: def.gold,
         radius: def.radius, dead: false, respawnAt: 0, nextAttack: 0, kx: 0, ky: 0,
         bossScaled: false, nextSpecialAt: 0, damagers: new Map(),
+        affix: s.affix ?? null, elite, summonedBy: null, expiresAt: 0,
+        shield: maxShield, maxShield, shieldAt: 0, stunUntil: 0, aim: 0, nextSummonAt: 0,
+        engaged: false, phase: 1, slowUntil: 0, slowFactor: 0, castUntil: 0, nextSlamAt: 0, nextBreathAt: 0, nextOrbsAt: 0, nextAddsAt: 0,
       };
     });
   }
@@ -500,6 +626,7 @@ export class World extends DurableObject {
     const dt = dtMs / 1000;
     this.updatePlayers(now, dt);
     this.updateEnemies(now, dt);
+    this.updateTelegraphs(now);
     this.updateProjectiles(now, dt);
     this.updateTrades(now);
     // 邀请过期
@@ -537,6 +664,10 @@ export class World extends DurableObject {
       enemies: this.enemies.map((e) => ({
         id: e.id, type: e.type, x: Math.round(e.x * 10) / 10, y: Math.round(e.y * 10) / 10,
         hp: Math.round(e.hp), maxHp: Math.round(e.maxHp), dead: e.dead,
+        name: enemyLabel(e), affix: e.affix, elite: e.elite, summoner: !!e.summonedBy,
+        shield: Math.round(e.shield), maxShield: Math.round(e.maxShield),
+        isBoss: !!ENEMY_DEFS[e.type]?.isBoss, phase: e.phase, engaged: e.engaged,
+        aim: Math.round(e.aim * 100) / 100, slow: now < e.slowUntil ? e.slowFactor : 0,
       })),
       projectiles: this.projectiles.map((pr) => ({
         id: pr.id, kind: pr.kind, x: Math.round(pr.x), y: Math.round(pr.y), enemy: pr.enemy,
@@ -624,14 +755,31 @@ export class World extends DurableObject {
   private updateEnemies(now: number, dt: number) {
     for (const e of this.enemies) {
       if (e.dead) {
+        if (e.summonedBy) continue;
         if (now >= e.respawnAt) {
           const def = ENEMY_DEFS[e.type];
           e.dead = false; e.x = e.homeX; e.y = e.homeY;
-          e.maxHp = def.maxHp; e.hp = def.maxHp;
+          const maxHp = Math.round(def.maxHp * (e.elite ? 1.25 : 1));
+          e.maxHp = maxHp; e.hp = maxHp;
+          e.dmg = Math.round(def.dmg * (e.elite ? 1.12 : 1));
+          e.shield = e.maxShield; e.shieldAt = 0; e.stunUntil = 0; e.aim = 0; e.nextSummonAt = 0;
+          e.engaged = false; e.phase = 1; e.castUntil = 0;
+          e.slowUntil = 0; e.slowFactor = 0;
+          e.nextSlamAt = 0; e.nextBreathAt = 0; e.nextOrbsAt = 0; e.nextAddsAt = 0;
+          e.nextAttack = 0;
           e.bossScaled = false; e.nextSpecialAt = 0; e.kx = 0; e.ky = 0;
           e.damagers.clear();
         }
         continue;
+      }
+      const def = ENEMY_DEFS[e.type];
+      if (e.summonedBy) {
+        const owner = this.enemies.find((x) => x.id === e.summonedBy);
+        if (!owner || owner.dead || now >= e.expiresAt) {
+          e.dead = true; e.hp = 0; e.respawnAt = Number.MAX_SAFE_INTEGER;
+          this.broadcast({ t: "fx", kind: "death", enemy: e.id, etype: e.type, x: e.x, y: e.y, boss: false });
+          continue;
+        }
       }
       const homeDist = Math.hypot(e.x - e.homeX, e.y - e.homeY);
       // 选目标：离自己最近、不在安全区、没有离家太远的活人
@@ -639,7 +787,7 @@ export class World extends DurableObject {
       let best = Infinity;
       for (const p of this.players.values()) {
         if (p.dead || inVillage(p.x, p.y)) continue;
-        if (e.type === "boss" && !inBossRoom(p.x, p.y)) continue; // 首领只迎战进入房间的玩家
+        if (def.isBoss && !inBossArea(e.type, p.x, p.y)) continue; // 首领只迎战进入各自区域的玩家
         if (Math.hypot(p.x - e.homeX, p.y - e.homeY) > e.leash + 40) continue;
         const d = Math.hypot(p.x - e.x, p.y - e.y);
         if (d <= e.aggro && d < best) { best = d; target = p; }
@@ -664,40 +812,63 @@ export class World extends DurableObject {
         e.kx *= decay; e.ky *= decay;
       }
 
+      // 壁垒词缀护盾脱战后缓慢恢复
+      if (e.maxShield > 0 && e.shield < e.maxShield && now - e.shieldAt > 3500) {
+        e.shield = Math.min(e.maxShield, e.shield + e.maxShield * 0.14 * dt);
+      }
+
       if (target && homeDist <= e.leash) {
-        if (best <= e.range + e.radius && now >= e.nextAttack) {
-          e.nextAttack = now + e.cd * 1000;
-          this.broadcast({ t: "fx", kind: "enemySwing", id: e.id, x: e.x, y: e.y, aim: Math.atan2(target.y - e.y, target.x - e.x) });
-          this.hurtPlayer(target, e.dmg, undefined, { pvp: false });
-        } else if (best > e.range + e.radius - 8) {
-          const ang = Math.atan2(target.y - e.y, target.x - e.x);
-          const sp = e.speed * dt;
-          this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
-        }
-        // 首领二阶段：血量过半后周期释放弹幕
-        if (e.type === "boss" && e.hp <= e.maxHp * 0.5) {
-          if (!e.nextSpecialAt) e.nextSpecialAt = now + 1200;
-          if (now >= e.nextSpecialAt) {
-            e.nextSpecialAt = now + 3200;
-            const n = 12;
-            for (let i = 0; i < n; i++) {
-              const a = (Math.PI * 2 * i) / n + e.nextSpecialAt * 0.001;
-              this.spawnProjectile("", "orb", e.x, e.y, a, 185, 16, 0, true, 3.2, 8);
+        const ang = Math.atan2(target.y - e.y, target.x - e.x);
+        if (def.isBoss) {
+          this.updateBoss(e, def, target, ang, now, dt);
+        } else if (now >= e.stunUntil) {
+          const enraged = e.affix === "berserk" && e.hp <= e.maxHp * 0.5;
+          const dmgMult = enraged ? 1.3 : 1;
+          const moveMult = enraged ? 1.4 : 1;
+          const slowMult = this.slowMult(e, now);
+          if (e.affix === "summoner") {
+            if (!e.nextSummonAt) e.nextSummonAt = now + 4000;
+            if (now >= e.nextSummonAt) {
+              e.nextSummonAt = now + 11000;
+              this.summonAdds(e, def.summonType ?? "wolf", 1, now, 30000, 0.6);
+              this.broadcast({ t: "fx", kind: "summon", id: e.id, x: e.x, y: e.y });
             }
-            this.broadcast({ t: "fx", kind: "nova", x: e.x, y: e.y });
+          }
+          e.aim = ang;
+          if (def.ranged) {
+            if (best <= e.range && now >= e.nextAttack && this.hasLos(e.x, e.y, target.x, target.y)) {
+              e.nextAttack = now + e.cd * 1000;
+              this.broadcast({ t: "fx", kind: "enemyCast", id: e.id, x: e.x, y: e.y, aim: ang, etype: e.type });
+              const kind = def.projectile ?? "arrow";
+              this.spawnProjectile("", kind, e.x + Math.cos(ang) * 16, e.y + Math.sin(ang) * 16, ang, kind === "arrow" ? 265 : 230, e.dmg * dmgMult, 0, true, 2.2, 6);
+            } else if (best > 165) {
+              this.tryMoveEnemy(e, Math.cos(ang) * e.speed * moveMult * slowMult * dt, Math.sin(ang) * e.speed * moveMult * slowMult * dt);
+            } else if (best < 85) {
+              this.tryMoveEnemy(e, -Math.cos(ang) * e.speed * 0.7 * moveMult * slowMult * dt, -Math.sin(ang) * e.speed * 0.7 * moveMult * slowMult * dt);
+            }
+          } else if (best <= e.range + e.radius && now >= e.nextAttack) {
+            e.nextAttack = now + e.cd * 1000;
+            this.broadcast({ t: "fx", kind: "enemySwing", id: e.id, x: e.x, y: e.y, aim: ang });
+            this.hurtPlayer(target, e.dmg * dmgMult, undefined, { pvp: false });
+          } else if (best > e.range + e.radius - 8) {
+            const sp = e.speed * moveMult * slowMult * dt;
+            this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
           }
         }
-      } else if (homeDist > 6) {
-        const ang = Math.atan2(e.homeY - e.y, e.homeX - e.x);
-        const sp = e.speed * 0.8 * dt;
-        this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
-      } else if (homeDist <= e.leash) {
-        // 脱战回血
-        e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.08 * dt);
-        if (e.type === "boss" && e.bossScaled && e.hp >= e.maxHp) {
-          // 满血后恢复基础面板，等待下一次交战重新缩放
-          const def = ENEMY_DEFS[e.type];
-          e.maxHp = def.maxHp; e.hp = def.maxHp; e.bossScaled = false;
+      } else {
+        if (def.isBoss && e.engaged) this.bossReset(e);
+        if (homeDist > 6) {
+          const ang = Math.atan2(e.homeY - e.y, e.homeX - e.x);
+          const sp = e.speed * 0.8 * dt;
+          this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
+        } else if (homeDist <= e.leash && !e.summonedBy) {
+          // 脱战回血
+          e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.08 * dt);
+          if (def.isBoss && e.bossScaled && e.hp >= e.maxHp) {
+            // 满血后恢复基础面板，等待下一次交战重新缩放
+            e.maxHp = def.maxHp; e.hp = def.maxHp; e.bossScaled = false;
+            e.shield = e.maxShield;
+          }
         }
       }
     }
@@ -718,6 +889,173 @@ export class World extends DurableObject {
           this.tryMoveEnemy(b, nx * push, ny * push);
         }
       }
+    }
+  }
+
+  private hasLos(x1: number, y1: number, x2: number, y2: number): boolean {
+    const steps = Math.max(1, Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 14));
+    for (let i = 1; i < steps; i++) {
+      const x = x1 + ((x2 - x1) * i) / steps;
+      const y = y1 + ((y2 - y1) * i) / steps;
+      if (isSolidAt(x, y, this.flags)) return false;
+    }
+    return true;
+  }
+
+  private slowMult(e: Enemy, now: number): number {
+    return now < e.slowUntil ? Math.max(0.15, 1 - e.slowFactor) : 1;
+  }
+
+  private summonAdds(owner: Enemy, type: EnemyType, count: number, now: number, ttlMs: number, hpMult: number) {
+    const def = ENEMY_DEFS[type];
+    if (!def) return;
+    for (let i = 0; i < count; i++) {
+      let px = owner.x, py = owner.y;
+      for (let tries = 0; tries < 14; tries++) {
+        const ang = Math.random() * Math.PI * 2;
+        const dist = owner.radius + 22 + Math.random() * 42;
+        const x = owner.x + Math.cos(ang) * dist, y = owner.y + Math.sin(ang) * dist;
+        if (canStand(x, y, Math.min(def.radius, 15), this.flags) && Math.hypot(x - owner.homeX, y - owner.homeY) <= owner.leash) {
+          px = x; py = y; break;
+        }
+      }
+      const hp = Math.max(1, Math.round(def.maxHp * hpMult));
+      this.enemies.push({
+        id: `sum_${this.seq++}`, type, homeX: px, homeY: py, x: px, y: py,
+        maxHp: hp, hp, speed: def.speed, dmg: Math.max(1, Math.round(def.dmg * (hpMult < 1 ? 0.75 : 0.85))),
+        range: def.range, cd: def.cd, aggro: def.aggro, leash: owner.leash, respawn: 1, gold: [0, 0],
+        radius: def.radius, dead: false, respawnAt: 0, nextAttack: now + 700, kx: 0, ky: 0,
+        bossScaled: false, nextSpecialAt: 0, damagers: new Map(),
+        affix: null, elite: false, summonedBy: owner.id, expiresAt: now + ttlMs,
+        shield: 0, maxShield: 0, shieldAt: 0, stunUntil: 0, aim: 0, nextSummonAt: 0,
+        engaged: false, phase: 1, slowUntil: 0, slowFactor: 0, castUntil: 0, nextSlamAt: 0, nextBreathAt: 0, nextOrbsAt: 0, nextAddsAt: 0,
+      });
+    }
+  }
+
+  private startTelegraph(e: Enemy, skill: Telegraph["skill"], x: number, y: number, radius: number, arc: number, aim: number, dmg: number, now: number, castMs: number) {
+    const id = this.tgSeq++;
+    this.telegraphs.push({ id, enemyId: e.id, skill, x, y, radius, arc, aim, hitAt: now + castMs, dmg });
+    this.broadcast({ t: "fx", kind: "telegraph", id, enemy: e.id, skill, x, y, radius, arc, aim, dur: castMs });
+  }
+
+  private cancelTelegraphs(enemyId: string) {
+    const removed = this.telegraphs.filter((t) => t.enemyId === enemyId);
+    if (!removed.length) return;
+    this.telegraphs = this.telegraphs.filter((t) => t.enemyId !== enemyId);
+    for (const t of removed) this.broadcast({ t: "fx", kind: "telegraphCancel", id: t.id });
+  }
+
+  private updateTelegraphs(now: number) {
+    if (!this.telegraphs.length) return;
+    const keep: Telegraph[] = [];
+    for (const tg of this.telegraphs) {
+      if (now < tg.hitAt) { keep.push(tg); continue; }
+      this.broadcast({ t: "fx", kind: "telegraphBurst", id: tg.id, skill: tg.skill, x: tg.x, y: tg.y, radius: tg.radius, arc: tg.arc, aim: tg.aim });
+      const owner = this.enemies.find((e) => e.id === tg.enemyId);
+      if (!owner || owner.dead) continue;
+      for (const p of [...this.players.values()]) {
+        if (p.dead || inVillage(p.x, p.y)) continue;
+        const dx = p.x - tg.x, dy = p.y - tg.y;
+        const d = Math.hypot(dx, dy);
+        const inside = tg.skill === "slam"
+          ? d <= tg.radius + 6
+          : d <= tg.radius + 8 && (d < 14 || Math.abs(this.normAngle(Math.atan2(dy, dx) - tg.aim)) <= tg.arc / 2);
+        if (inside) this.hurtPlayer(p, tg.dmg, undefined, { pvp: false });
+      }
+    }
+    this.telegraphs = keep;
+  }
+
+  private bossReset(e: Enemy) {
+    this.cancelTelegraphs(e.id);
+    e.engaged = false; e.phase = 1; e.castUntil = 0;
+    e.nextSlamAt = 0; e.nextBreathAt = 0; e.nextOrbsAt = 0; e.nextAddsAt = 0; e.nextAttack = 0;
+  }
+
+  // 区域首领：三阶段，预警砸地 / 扇形吐息 / 弹幕 / 召唤
+  private updateBoss(e: Enemy, def: EnemyDef, target: P, ang: number, now: number, dt: number) {
+    const kit = BOSS_KITS[def.kit ?? "moloch"];
+    if (!kit) return;
+    if (!e.engaged) {
+      e.engaged = true;
+      const ratio0 = e.hp / e.maxHp;
+      e.phase = ratio0 > 0.66 ? 1 : ratio0 > 0.33 ? 2 : 3;
+      e.castUntil = 0;
+      e.nextOrbsAt = now + 900;
+      e.nextSlamAt = now + 1700;
+      e.nextBreathAt = now + 2400;
+      e.nextAddsAt = now + 3000;
+      e.nextAttack = now + 500;
+    }
+    const ratio = e.hp / e.maxHp;
+    const np = ratio > 0.66 ? 1 : ratio > 0.33 ? 2 : 3;
+    if (np !== e.phase) {
+      const up = np > e.phase;
+      e.phase = np;
+      if (up) {
+        this.broadcast({ t: "fx", kind: "bossPhase", id: e.id, x: e.x, y: e.y, phase: np });
+        this.broadcastToast(`${enemyLabel(e)}进入${np === 2 ? "第二阶段" : "第三阶段"}：${kit.phases[np - 2]}！`);
+        e.castUntil = 0;
+        e.nextSlamAt = now + 900;
+        e.nextBreathAt = now + 1100;
+        e.nextOrbsAt = now + 500;
+        e.nextAddsAt = now + 2200;
+      }
+    }
+    e.aim = ang;
+    const d = Math.hypot(target.x - e.x, target.y - e.y);
+    // 二阶段起：无预警快速弹幕（走位/翻滚躲避）
+    if (e.phase >= 2 && now >= e.nextOrbsAt && now >= e.castUntil) {
+      e.nextOrbsAt = now + (e.phase === 3 ? 3000 : 3600);
+      const n = e.phase === 3 ? 14 : 12;
+      for (let i = 0; i < n; i++) {
+        const a = (Math.PI * 2 * i) / n + now * 0.001;
+        this.spawnProjectile("", "orb", e.x, e.y, a, e.phase === 3 ? 200 : 185, 16, 0, true, 3.4, 8);
+      }
+      this.broadcast({ t: "fx", kind: "nova", x: e.x, y: e.y });
+    }
+    if (now < e.castUntil) return;
+    let acted = false;
+    if (e.phase >= 3 && now >= e.nextAddsAt) {
+      e.nextAddsAt = now + 12000;
+      const adds = this.enemies.filter((x) => !x.dead && x.summonedBy === e.id).length;
+      if (adds < 4) {
+        const count = Math.min(2, 4 - adds);
+        if (kit.adds[0] === kit.adds[1]) this.summonAdds(e, kit.adds[0], count, now, 45000, 1);
+        else {
+          this.summonAdds(e, kit.adds[0], 1, now, 45000, 1);
+          if (count > 1) this.summonAdds(e, kit.adds[1], count - 1, now, 45000, 1);
+        }
+        this.broadcast({ t: "fx", kind: "summon", id: e.id, x: e.x, y: e.y });
+        e.castUntil = now + 550;
+        acted = true;
+      }
+    }
+    if (!acted && now >= e.nextSlamAt) {
+      if (d <= 300) {
+        this.startTelegraph(e, "slam", target.x, target.y, e.phase === 3 ? 98 : 86, 0, 0, e.dmg, now, 900);
+        e.nextSlamAt = now + (e.phase === 3 ? 4700 : 5400);
+        e.castUntil = now + 950;
+        acted = true;
+      } else e.nextSlamAt = now + 700;
+    }
+    if (!acted && e.phase >= 2 && now >= e.nextBreathAt) {
+      if (d <= 230) {
+        this.startTelegraph(e, "breath", e.x, e.y, 175, 1.15, ang, Math.round(e.dmg * 0.8), now, 1050);
+        e.nextBreathAt = now + (e.phase === 3 ? 5000 : 6200);
+        e.castUntil = now + 1100;
+        acted = true;
+      } else e.nextBreathAt = now + 700;
+    }
+    if (acted) return;
+    if (d <= e.range + e.radius && now >= e.nextAttack) {
+      e.nextAttack = now + e.cd * 1000;
+      this.broadcast({ t: "fx", kind: "enemySwing", id: e.id, x: e.x, y: e.y, aim: ang });
+      this.hurtPlayer(target, e.dmg, undefined, { pvp: false });
+    } else if (d > e.range + e.radius - 8) {
+      const sp = e.speed * (e.phase === 3 ? 1.15 : 1) * this.slowMult(e, now) * dt;
+      this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
     }
   }
 
@@ -764,6 +1102,7 @@ export class World extends DurableObject {
             const crit = Math.random() < pr.critChance;
             const owner = this.players.get(pr.owner);
             this.hurtEnemy(e, pr.dmg * (crit ? 1.75 : 1), owner, crit, "enemy");
+            if (!e.dead && pr.slow > 0 && pr.slowMs > 0) this.applySlow(e, pr.slow, pr.slowMs, now);
             hit = true;
             break;
           }
@@ -820,43 +1159,69 @@ export class World extends DurableObject {
   private hurtEnemy(e: Enemy, rawDmg: number, attacker: P | undefined, crit: boolean, fxTarget: string) {
     if (e.dead) return;
     const now = Date.now();
-    if (e.type === "boss" && !e.bossScaled) {
-      const near = [...this.players.values()].filter((p) => !p.dead && (inBossRoom(p.x, p.y) || Math.hypot(p.x - e.x, p.y - e.y) < 160)).length;
+    const def = ENEMY_DEFS[e.type];
+    if (def.isBoss && !e.bossScaled) {
+      const near = [...this.players.values()].filter((p) => !p.dead && (inBossArea(e.type, p.x, p.y) || Math.hypot(p.x - e.x, p.y - e.y) < 160)).length;
       const count = Math.max(1, near);
-      e.maxHp = ENEMY_DEFS.boss.maxHp + 450 * (count - 1);
+      const base = Math.round(def.maxHp * (e.elite ? 1.25 : 1));
+      e.maxHp = base + Math.round(base * 0.5) * (count - 1);
       e.hp = e.maxHp;
       e.bossScaled = true;
-      if (count > 1) this.broadcastToast(`遗迹守卫被 ${count} 名冒险者惊动，生命提高到了 ${e.maxHp}！`);
+      if (count > 1) this.broadcastToast(`${def.name}被 ${count} 名冒险者惊动，生命提高到了 ${e.maxHp}！`);
     }
     let dmg = rawDmg;
     if (attacker && attacker.stats.lowHpBonus > 0 && attacker.hp < attacker.stats.maxHp * 0.4) {
       dmg *= 1 + attacker.stats.lowHpBonus;
     }
     const final = Math.max(1, Math.round(dmg));
-    e.hp = Math.max(0, e.hp - final);
+    let hpDmg = final;
+    let absorbed = 0;
+    if (e.shield > 0) {
+      absorbed = Math.min(e.shield, hpDmg);
+      e.shield -= absorbed;
+      hpDmg -= absorbed;
+      e.shieldAt = now;
+    }
+    if (hpDmg > 0) {
+      e.hp = Math.max(0, e.hp - hpDmg);
+      if (!def.isBoss) e.stunUntil = Math.max(e.stunUntil, now + (e.affix ? 45 : 75));
+    }
     if (attacker) {
       e.damagers.set(attacker.name, now);
-      if (attacker.stats.lifesteal > 0 && !attacker.dead) {
-        attacker.hp = Math.min(attacker.stats.maxHp, attacker.hp + final * attacker.stats.lifesteal);
+      if (attacker.stats.lifesteal > 0 && !attacker.dead && hpDmg > 0) {
+        attacker.hp = Math.min(attacker.stats.maxHp, attacker.hp + hpDmg * attacker.stats.lifesteal);
       }
     }
     this.broadcast({
       t: "fx", kind: "hit", target: e.id, x: e.x, y: e.y - e.radius - 8,
-      dmg: final, crit, by: attacker?.name ?? null,
+      dmg: hpDmg, absorbed, crit, by: attacker?.name ?? null,
     });
     if (e.hp <= 0) this.killEnemy(e, attacker, now);
   }
 
   private killEnemy(e: Enemy, killer: P | undefined, now: number) {
+    const def = ENEMY_DEFS[e.type];
     e.dead = true;
     e.hp = 0;
-    e.respawnAt = now + e.respawn * 1000;
+    e.respawnAt = e.summonedBy ? Number.MAX_SAFE_INTEGER : now + e.respawn * 1000;
     e.kx = 0; e.ky = 0;
-    this.broadcast({ t: "fx", kind: "death", enemy: e.id, etype: e.type, x: e.x, y: e.y, boss: e.type === "boss" });
+    this.cancelTelegraphs(e.id);
+    this.broadcast({ t: "fx", kind: "death", enemy: e.id, etype: e.type, x: e.x, y: e.y, boss: !!def.isBoss });
+    // 召唤者倒下时，其召唤物一并消散
+    if (e.affix === "summoner" || def.isBoss) {
+      for (const s of this.enemies) {
+        if (!s.dead && s.summonedBy === e.id) {
+          s.dead = true; s.hp = 0; s.respawnAt = Number.MAX_SAFE_INTEGER;
+          this.broadcast({ t: "fx", kind: "death", enemy: s.id, etype: s.type, x: s.x, y: s.y, boss: false });
+        }
+      }
+    }
+    if (e.summonedBy) { e.damagers.clear(); return; }
     // 参与者 + 他们的在线队友
     const participants = new Set<string>();
     for (const [name, t] of e.damagers) if (now - t < 30000 && this.players.has(name)) participants.add(name);
     if (killer) participants.add(killer.name);
+    e.damagers.clear();
     const recipients = new Set<string>(participants);
     for (const name of participants) {
       const p = this.players.get(name);
@@ -864,18 +1229,25 @@ export class World extends DurableObject {
       const party = this.parties.get(p.partyId);
       if (party) for (const m of party.members) if (this.players.has(m)) recipients.add(m);
     }
-    if (e.type === "boss") {
+    if (def.isBoss) {
       for (const name of recipients) {
         const p = this.players.get(name);
-        if (p) this.grantBossRewards(p);
+        if (p) this.grantBossRewards(p, e.type);
       }
-      this.broadcastToast(`遗迹守卫·摩洛克被击败了！${e.respawn} 秒后重生。`);
-    } else if (e.type === "troll") {
+      this.broadcastToast(`${def.name}被击败了！${e.respawn} 秒后重生。`);
+    } else if (e.elite) {
       for (const name of recipients) {
         const p = this.players.get(name);
-        if (p) this.grantEliteRewards(p);
+        if (!p) continue;
+        if (e.type === "troll") this.grantEliteRewards(p);
+        else {
+          const gold = Math.round(((e.gold[0] + e.gold[1]) / 2) * 1.8);
+          this.giveGold(p, gold, `击败${enemyLabel(e)} +${gold} 金币`);
+          const pool = ELITE_POOLS[e.type] ?? ELITE_POOLS.archer;
+          this.grantItem(p, pool[Math.floor(Math.random() * pool.length)], "elite");
+        }
       }
-      this.broadcastToast("森林巨魔被击败了！");
+      this.broadcastToast(`${enemyLabel(e)}被击败了！`);
     } else {
       for (const name of recipients) {
         const p = this.players.get(name);
@@ -884,7 +1256,31 @@ export class World extends DurableObject {
         this.giveGold(p, gold, `击败${ENEMY_DEFS[e.type].name} +${gold} 金币`);
       }
     }
-    e.damagers.clear();
+    for (const name of participants) {
+      const p = this.players.get(name);
+      if (p) this.advanceBounty(p, e.type);
+    }
+  }
+
+  private advanceBounty(p: P, type: string) {
+    const b = p.bounty;
+    if (!b || b.type !== type || b.have >= b.need) return;
+    b.have++;
+    this.savePlayer(p);
+    this.sendSync(p);
+    if (b.have >= b.need) this.toast(p.name, `悬赏完成：${ENEMY_DEFS[type]?.name ?? type} ${b.need}/${b.need}，可领取 ${b.gold} 金币`);
+  }
+
+  private handleBounty(p: P, msg: any) {
+    if (String(msg.action || "") !== "claim") return;
+    const b = p.bounty;
+    if (!b) return;
+    if (b.have < b.need) { this.toast(p.name, "悬赏尚未完成"); return; }
+    const reward = b.gold;
+    const label = ENEMY_DEFS[b.type]?.name ?? b.type;
+    p.bounty = makeBounty(b.index + 1);
+    this.giveGold(p, reward, `领取悬赏 ${label} +${reward} 金币`);
+    this.sendSync(p);
   }
 
   private giveGold(p: P, amount: number, msg?: string) {
@@ -895,39 +1291,59 @@ export class World extends DurableObject {
     if (msg) this.toast(p.name, msg);
   }
 
-  private grantItem(p: P, itemId: string): boolean {
+  private grantItem(p: P, itemId: string, kind: "plain" | "chest" | "elite" | "boss" = "plain"): boolean {
     const def = ITEMS[itemId];
     if (!def) return false;
-    if (p.inventory.some((i) => i.itemId === itemId)) {
+    if (def.slot === "spell" && p.inventory.some((i) => i.itemId === itemId)) {
       p.gold = Math.floor(p.gold) + 50;
       this.toast(p.name, `已拥有「${def.name}」，转化为 50 金币`);
       this.savePlayer(p);
       this.sendSync(p);
       return false;
     }
-    p.inventory.push({ uid: crypto.randomUUID(), itemId });
+    const inst: ItemInstance = { uid: crypto.randomUUID(), itemId };
+    const q = def.slot === "spell" || kind === "plain" ? 0 : rollQuality(kind);
+    if (q > 0) {
+      inst.q = q;
+      inst.affixes = rollAffixes(itemId, q);
+    }
+    p.inventory.push(inst);
     this.savePlayer(p);
     this.sendSync(p);
-    this.toast(p.name, `获得装备：${def.name}`);
+    this.toast(p.name, `获得装备：${def.name}${q > 0 ? `（${QUALITY_NAMES[q]}）` : ""}`);
+    if (inst.affixes?.length) this.toast(p.name, `词条：${inst.affixes.map(affixText).join("、")}`);
     return true;
   }
 
   private grantEliteRewards(p: P) {
-    this.grantItem(p, "great_sword");
-    this.grantItem(p, "blood_amulet");
+    this.grantItem(p, "great_sword", "elite");
+    this.grantItem(p, "blood_amulet", "elite");
     this.giveGold(p, 40, "击败森林巨魔 +40 金币");
   }
 
-  private grantBossRewards(p: P) {
-    if (p.bossKills === 0) {
-      p.bossKills = 1;
-      this.toast(p.name, "首杀奖励：遗迹守卫的宝藏！");
-      this.grantItem(p, "ember_staff");
-      this.grantItem(p, "iron_armor");
-      this.grantItem(p, "berserker_ring");
-      this.giveGold(p, 200, "首杀守卫 +200 金币");
+  private grantBossRewards(p: P, bossType = "boss") {
+    const first = !p.bossClears.includes(bossType);
+    if (first) {
+      p.bossClears.push(bossType);
+      p.bossKills = Math.max(0, p.bossKills || 0) + 1;
+      const rewards: Record<string, { name: string; items: string[]; gold: number }> = {
+        boss: { name: "遗迹守卫", items: ["ember_staff", "iron_armor", "berserker_ring"], gold: 200 },
+        mireboss: { name: "腐沼领主", items: ["frost_wand", "mana_robe", "frost_nova"], gold: 240 },
+        caveboss: { name: "地脉守卫", items: ["chain_lightning", "dragon_scale", "blood_reaper"], gold: 320 },
+      };
+      const r = rewards[bossType] ?? rewards.boss;
+      this.toast(p.name, `首杀奖励：${r.name}的宝藏！`);
+      for (const id of r.items) this.grantItem(p, id, "boss");
+      this.giveGold(p, r.gold, `首杀${r.name} +${r.gold} 金币`);
     } else {
-      this.giveGold(p, 60, "再次击败遗迹守卫 +60 金币");
+      const repeat: Record<string, { name: string; gold: number }> = {
+        boss: { name: "遗迹守卫", gold: 80 },
+        mireboss: { name: "腐沼领主", gold: 100 },
+        caveboss: { name: "地脉守卫", gold: 120 },
+      };
+      const rr = repeat[bossType] ?? repeat.boss;
+      this.giveGold(p, rr.gold, `再次击败${rr.name} +${rr.gold} 金币`);
+      this.grantItem(p, BOSS_REPEAT_POOL[Math.floor(Math.random() * BOSS_REPEAT_POOL.length)], "elite");
     }
     this.savePlayer(p);
     this.sendSync(p);
@@ -965,11 +1381,18 @@ export class World extends DurableObject {
     this.broadcast({ t: "flags", flags: this.flags });
   }
 
-  private spawnProjectile(owner: string, kind: Projectile["kind"], x: number, y: number, aim: number, speed: number, dmg: number, critChance: number, enemy: boolean, ttl: number, radius: number) {
+  private applySlow(e: Enemy, slow: number, ms: number, now: number) {
+    const s = Math.max(0, Math.min(0.9, slow));
+    if (s <= 0 || ms <= 0) return;
+    if (now >= e.slowUntil || s >= e.slowFactor) e.slowFactor = s;
+    e.slowUntil = Math.max(e.slowUntil, now + ms);
+  }
+
+  private spawnProjectile(owner: string, kind: Projectile["kind"], x: number, y: number, aim: number, speed: number, dmg: number, critChance: number, enemy: boolean, ttl: number, radius: number, slow = 0, slowMs = 0) {
     const id = this.projSeq++;
     this.projectiles.push({
       id, owner, enemy, kind, x, y, vx: Math.cos(aim) * speed, vy: Math.sin(aim) * speed,
-      ttl, dmg, critChance, radius,
+      ttl, dmg, critChance, radius, slow, slowMs,
     });
   }
 
@@ -998,7 +1421,10 @@ export class World extends DurableObject {
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
         this.tryDash(p, now); break;
       case "interact": this.tryInteract(p, now); break;
+      case "travel": this.tryTravel(p, msg, now); break;
       case "equip": this.tryEquip(p, msg, now); break;
+      case "enhance": this.tryEnhance(p, msg, now); break;
+      case "bounty": this.handleBounty(p, msg); break;
       case "chat": this.handleChat(p, msg); break;
       case "social": this.handleSocial(p, msg, now); break;
       case "party": this.handleParty(p, msg, now); break;
@@ -1022,8 +1448,9 @@ export class World extends DurableObject {
       const d = Math.hypot(cx - p.x, cy - p.y);
       if (d <= range + 44 && Math.abs(this.normAngle(Math.atan2(cy - p.y, cx - p.x) - p.aim)) <= 0.95) this.breakBoulder(p);
     }
-    if (w?.projectile === "bolt") {
-      this.spawnProjectile(p.name, "bolt", p.x + Math.cos(p.aim) * 18, p.y + Math.sin(p.aim) * 18, p.aim, 430, dmg, st.crit, false, 1.1, 5);
+    if (w?.projectile) {
+      const arrow = w.projectile === "arrow";
+      this.spawnProjectile(p.name, arrow ? "arrow" : "bolt", p.x + Math.cos(p.aim) * 18, p.y + Math.sin(p.aim) * 18, p.aim, arrow ? 520 : 430, dmg, st.crit, false, arrow ? 1.5 : 1.1, 5, st.slow, st.slowMs);
       return;
     }
     // 近战敌人
@@ -1058,7 +1485,6 @@ export class World extends DurableObject {
     if (!def?.spell) { this.toast(p.name, "尚未装备法术。打开背包装备一个法术。"); return; }
     const sp = def.spell;
     if (now < p.nextSpell) return;
-    if (!["fireball", "heal", "blink"].includes(sp.type)) return;
     if (Math.abs(p.aim) > 1000) p.aim = 0;
     if (sp.type === "heal" && p.hp >= p.stats.maxHp - 0.5) { this.toast(p.name, "生命值已满"); return; }
     if (p.mp < sp.cost) { this.toast(p.name, "法力不足"); return; }
@@ -1087,6 +1513,42 @@ export class World extends DurableObject {
         }
       }
       if (!moved) { p.mp = Math.min(p.stats.maxMp, p.mp + sp.cost); p.nextSpell = 0; this.toast(p.name, "前方无法闪现"); }
+    } else if (sp.type === "chain") {
+      const hit = new Set<Enemy>();
+      const points = [{ x: p.x, y: p.y }];
+      let cx = p.x, cy = p.y, hitDmg = power;
+      const bounces = Math.max(1, Math.min(6, Math.floor(sp.bounces ?? 3)));
+      for (let b = 0; b < bounces; b++) {
+        let bestE: Enemy | null = null;
+        let bestD = b === 0 ? sp.range ?? 300 : 180;
+        for (const e of this.enemies) {
+          if (e.dead || hit.has(e)) continue;
+          const d = Math.hypot(e.x - cx, e.y - cy);
+          if (d <= bestD + e.radius * 0.5) { bestD = d; bestE = e; }
+        }
+        if (!bestE) break;
+        hit.add(bestE);
+        points.push({ x: bestE.x, y: bestE.y });
+        const crit = Math.random() < p.stats.crit;
+        this.hurtEnemy(bestE, hitDmg * (crit ? 1.75 : 1), p, crit, "enemy");
+        cx = bestE.x; cy = bestE.y; hitDmg *= 0.75;
+      }
+      if (points.length === 1) {
+        p.mp = Math.min(p.stats.maxMp, p.mp + sp.cost); p.nextSpell = 0;
+        this.toast(p.name, "范围内没有可弹射的敌人");
+        return;
+      }
+      this.broadcast({ t: "fx", kind: "chain", user: p.name, points });
+    } else if (sp.type === "nova") {
+      const radius = sp.radius ?? 130;
+      for (const e of [...this.enemies]) {
+        if (e.dead) continue;
+        if (Math.hypot(e.x - p.x, e.y - p.y) > radius + e.radius * 0.5) continue;
+        const crit = Math.random() < p.stats.crit;
+        this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy");
+        if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);
+      }
+      this.broadcast({ t: "fx", kind: "novaSpell", user: p.name, x: p.x, y: p.y, radius });
     }
   }
 
@@ -1109,33 +1571,85 @@ export class World extends DurableObject {
     for (const c of CHEST_POS) {
       if (Math.hypot(c.x - p.x, c.y - p.y) > 58) continue;
       if (p.opened.includes(c.id)) continue;
-      const loot: Record<string, { items: string[]; gold: number }> = {
-        forest1: { items: ["fireball"], gold: 30 },
-        grove: { items: ["shadow_cloak", "heal"], gold: 80 },
-        ruins: { items: ["twin_daggers", "mana_crystal"], gold: 60 },
-      };
-      const l = loot[c.id];
+      const l = CHEST_LOOT[c.id];
       if (!l) continue;
       p.opened.push(c.id);
       this.savePlayer(p);
       this.broadcast({ t: "fx", kind: "chest", chest: c.id, x: c.x, y: c.y });
       this.toast(p.name, `打开了${c.name}！`);
-      for (const id of l.items) this.grantItem(p, id);
+      for (const id of l.items) this.grantItem(p, id, "chest");
       this.giveGold(p, l.gold, `宝箱金币 +${l.gold}`);
       this.sendSync(p);
       return;
     }
-    // 神龛：回满并设置存档点
-    if (Math.hypot(SHRINE_POS.x - p.x, SHRINE_POS.y - p.y) <= 60) {
-      p.checkpoint = { x: SHRINE_POS.x, y: SHRINE_POS.y };
+    // 神龛：回满、设置存档点并解锁传送目的地
+    const shrine = SHRINE_POS_LIST.find((s) => Math.hypot(s.x - p.x, s.y - p.y) <= 60);
+    if (shrine) {
+      const isNew = !p.waygates.includes(shrine.id);
+      if (isNew) p.waygates.push(shrine.id);
+      p.checkpoint = { x: shrine.x, y: shrine.y };
       p.hp = p.stats.maxHp;
       p.mp = p.stats.maxMp;
       p.invulnUntil = Math.max(p.invulnUntil, now + 500);
       this.savePlayer(p);
-      this.broadcast({ t: "fx", kind: "shrine", user: p.name, x: SHRINE_POS.x, y: SHRINE_POS.y });
-      this.toast(p.name, "在神龛休息：生命与法力已回满，存档点已更新。");
+      this.broadcast({ t: "fx", kind: "shrine", user: p.name, x: shrine.x, y: shrine.y });
+      this.toast(p.name, isNew
+        ? `点亮${shrine.name}：生命与法力已回满，存档点已更新，传送目的地已解锁。`
+        : `在${shrine.name}休息：生命与法力已回满，存档点已更新。`);
       this.sendSync(p);
+      return;
     }
+    // 洞窟符文石柱：三座全部点亮后开启地脉之门
+    for (const s of SEAL_POS) {
+      if (this.flags[s.id as keyof WorldFlags] === true) continue;
+      if (Math.hypot(s.x - p.x, s.y - p.y) > 58) continue;
+      const next = { ...this.flags };
+      if (s.id === "seal1") next.seal1 = true;
+      else if (s.id === "seal2") next.seal2 = true;
+      else if (s.id === "seal3") next.seal3 = true;
+      next.caveGate = next.seal1 && next.seal2 && next.seal3;
+      this.flags = next;
+      this.persistFlags();
+      const count = Number(next.seal1) + Number(next.seal2) + Number(next.seal3);
+      this.broadcast({ t: "fx", kind: "seal", user: p.name, x: s.x, y: s.y, count });
+      this.pushFlags();
+      if (next.caveGate) {
+        const gx = ((CAVE_GATE.x0 + CAVE_GATE.x1 + 1) / 2) * TILE;
+        const gy = (CAVE_GATE.ty + 0.5) * TILE;
+        this.broadcast({ t: "fx", kind: "gate", gate: "caveGate", x: gx, y: gy });
+        this.broadcastToast("三座符文石柱同时亮起，地脉之门缓缓开启！");
+      } else {
+        this.toast(p.name, `符文石柱亮起（${count}/3）`);
+      }
+      return;
+    }
+    // 腐沼图腾：转动后开启南部荆棘门
+    if (!this.flags.mireGate && Math.hypot(TOTEM_POS.x - p.x, TOTEM_POS.y - p.y) <= 60) {
+      this.flags = { ...this.flags, mireGate: true };
+      this.persistFlags();
+      const gx = ((MIRE_GATE.x0 + MIRE_GATE.x1 + 1) / 2) * TILE;
+      const gy = (MIRE_GATE.ty + 0.5) * TILE;
+      this.broadcast({ t: "fx", kind: "gate", gate: "mireGate", x: gx, y: gy });
+      this.broadcastToast(`${p.name} 转动了沼泽图腾，腐沼深处的荆棘退去！`);
+      this.pushFlags();
+    }
+  }
+
+  private tryTravel(p: P, msg: any, now: number) {
+    if (p.dead) return;
+    const id = String(msg.id || "");
+    const shrine = SHRINE_POS_LIST.find((s) => s.id === id);
+    if (!shrine) return;
+    if (!p.waygates.includes(id)) { this.toast(p.name, "尚未点亮该神龛，无法传送"); return; }
+    if (p.duelWith) { this.toast(p.name, "决斗中无法传送"); return; }
+    const fromX = p.x, fromY = p.y;
+    p.x = shrine.x; p.y = shrine.y;
+    p.keys = { up: false, down: false, left: false, right: false };
+    p.invulnUntil = Math.max(p.invulnUntil, now + 1500);
+    this.broadcast({ t: "fx", kind: "travel", user: p.name, x: fromX, y: fromY, x2: shrine.x, y2: shrine.y });
+    this.toast(p.name, `传送至${shrine.name}`);
+    this.savePlayer(p);
+    this.sendTo(p.name, { t: "respawn", x: shrine.x, y: shrine.y, now: Date.now() });
   }
 
   private tryEquip(p: P, msg: any, now: number) {
@@ -1164,6 +1678,30 @@ export class World extends DurableObject {
     this.sendSync(p);
     this.toast(p.name, `已装备：${itemId ? itemName(itemId) : "（空）"}`);
     this.broadcast({ t: "fx", kind: "equip", user: p.name, x: p.x, y: p.y });
+  }
+
+  private tryEnhance(p: P, msg: any, now: number) {
+    if (p.dead) return;
+    const uid = String(msg.uid || "");
+    const inst = p.inventory.find((i) => i.uid === uid);
+    if (!inst) { this.toast(p.name, "背包里没有这件装备"); return; }
+    const def = ITEMS[inst.itemId];
+    if (!def || def.slot === "spell") { this.toast(p.name, "只有武器、护甲和饰品可以强化"); return; }
+    if (this.isTradeLocked(p, uid)) { this.toast(p.name, "交易中的装备无法强化"); return; }
+    const plus = Math.max(0, Math.floor(Number(inst.plus) || 0));
+    if (plus >= MAX_PLUS) { this.toast(p.name, `已达最大强化等级 +${MAX_PLUS}`); return; }
+    const cost = enhanceCost(inst);
+    if (Math.floor(p.gold) < cost) { this.toast(p.name, `金币不足，强化需要 ${cost} 金币`); return; }
+    p.gold = Math.floor(p.gold) - cost;
+    inst.plus = plus + 1;
+    const oldStats = p.stats;
+    p.stats = deriveStats(p.inventory, p.equipped);
+    p.hp = Math.min(p.stats.maxHp, p.hp + Math.max(0, p.stats.maxHp - oldStats.maxHp));
+    p.mp = Math.min(p.stats.maxMp, p.mp + Math.max(0, p.stats.maxMp - oldStats.maxMp));
+    this.savePlayer(p);
+    this.sendSync(p);
+    this.toast(p.name, `强化成功：${def.name} +${inst.plus}（花费 ${cost} 金币）`);
+    this.broadcast({ t: "fx", kind: "enhance", user: p.name, x: p.x, y: p.y, aim: now });
   }
 
   private handleChat(p: P, msg: any) {
@@ -1425,14 +1963,24 @@ export class World extends DurableObject {
   }
 
   // ---------- auction ----------
+  private rowInst(r: any): ItemInstance {
+    let raw: any = {};
+    try { raw = JSON.parse(String(r.inst || "{}")); } catch { raw = {}; }
+    const inst: ItemInstance = { uid: String(r.uid), itemId: String(r.item_id) };
+    if (Number.isFinite(Number(raw?.plus))) inst.plus = Math.max(0, Math.floor(Number(raw.plus)));
+    if (Number.isFinite(Number(raw?.q))) inst.q = Math.max(0, Math.min(3, Math.floor(Number(raw.q))));
+    if (Array.isArray(raw?.affixes)) inst.affixes = raw.affixes;
+    return inst;
+  }
+
   private expireMarket(now: number): number {
     const sql = this.ctx.storage.sql;
-    const rows = sql.exec(`SELECT id, seller, uid, item_id FROM market WHERE expires_at <= ?`, now).toArray() as any[];
+    const rows = sql.exec(`SELECT id, seller, uid, item_id, inst FROM market WHERE expires_at <= ?`, now).toArray() as any[];
     let changed = 0;
     for (const r of rows) {
       sql.exec(`DELETE FROM market WHERE id=?`, r.id);
       const ok = this.withData(String(r.seller), (data) => {
-        if (!data.inventory.some((i) => i.uid === r.uid)) data.inventory.push({ uid: r.uid, itemId: r.item_id });
+        if (!data.inventory.some((i) => i.uid === r.uid)) data.inventory.push(this.rowInst(r));
       });
       changed++;
       const p = this.players.get(String(r.seller));
@@ -1444,8 +1992,14 @@ export class World extends DurableObject {
 
   private marketList() {
     const now = Date.now();
-    const rows = this.ctx.storage.sql.exec(`SELECT id, seller, item_id, price, expires_at FROM market WHERE expires_at > ? ORDER BY id DESC LIMIT 100`, now).toArray() as any[];
-    return rows.map((r) => ({ id: Number(r.id), seller: String(r.seller), itemId: String(r.item_id), price: Number(r.price), expiresAt: Number(r.expires_at) }));
+    const rows = this.ctx.storage.sql.exec(`SELECT id, seller, uid, item_id, price, expires_at, inst FROM market WHERE expires_at > ? ORDER BY id DESC LIMIT 100`, now).toArray() as any[];
+    return rows.map((r) => {
+      const inst = this.rowInst(r);
+      return {
+        id: Number(r.id), seller: String(r.seller), itemId: String(r.item_id), price: Number(r.price), expiresAt: Number(r.expires_at),
+        q: inst.q ?? 0, plus: inst.plus ?? 0, affixes: inst.affixes ?? [],
+      };
+    });
   }
 
   private broadcastMarket() {
@@ -1466,7 +2020,7 @@ export class World extends DurableObject {
       if (this.isTradeLocked(p, uid)) { this.toast(p.name, "交易中的物品无法上架"); return; }
       if (this.expireMarket(now) > 0) { /* 清理过期 */ }
       p.inventory = p.inventory.filter((i) => i.uid !== uid);
-      sql.exec(`INSERT INTO market (seller, uid, item_id, price, expires_at, created_at) VALUES (?,?,?,?,?,?)`, p.name, uid, inst.itemId, price, now + 48 * 3600 * 1000, now);
+      sql.exec(`INSERT INTO market (seller, uid, item_id, price, expires_at, created_at, inst) VALUES (?,?,?,?,?,?,?)`, p.name, uid, inst.itemId, price, now + 48 * 3600 * 1000, now, JSON.stringify(inst));
       this.savePlayer(p);
       this.sendSync(p);
       this.broadcastMarket();
@@ -1476,11 +2030,11 @@ export class World extends DurableObject {
     this.expireMarket(now);
     if (action === "cancel") {
       const id = Number(msg.id);
-      const rows = sql.exec(`SELECT id, seller, uid, item_id FROM market WHERE id=?`, id).toArray() as any[];
+      const rows = sql.exec(`SELECT id, seller, uid, item_id, inst FROM market WHERE id=?`, id).toArray() as any[];
       const r = rows[0];
       if (!r || r.seller !== p.name) { this.toast(p.name, "找不到你的这件拍卖品"); this.broadcastMarket(); return; }
       sql.exec(`DELETE FROM market WHERE id=?`, id);
-      if (!p.inventory.some((i) => i.uid === r.uid)) p.inventory.push({ uid: r.uid, itemId: r.item_id });
+      if (!p.inventory.some((i) => i.uid === r.uid)) p.inventory.push(this.rowInst(r));
       this.savePlayer(p);
       this.sendSync(p);
       this.broadcastMarket();
@@ -1489,14 +2043,14 @@ export class World extends DurableObject {
     }
     if (action === "buy") {
       const id = Number(msg.id);
-      const rows = sql.exec(`SELECT id, seller, uid, item_id, price FROM market WHERE id=?`, id).toArray() as any[];
+      const rows = sql.exec(`SELECT id, seller, uid, item_id, price, inst FROM market WHERE id=?`, id).toArray() as any[];
       const r = rows[0];
       if (!r) { this.toast(p.name, "拍卖品已被买走或下架"); this.broadcastMarket(); return; }
       if (r.seller === p.name) { this.toast(p.name, "不能购买自己上架的物品"); return; }
       if (p.gold < Number(r.price)) { this.toast(p.name, "金币不足"); return; }
       sql.exec(`DELETE FROM market WHERE id=?`, id);
       p.gold = Math.floor(p.gold) - Number(r.price);
-      p.inventory.push({ uid: r.uid, itemId: r.item_id });
+      p.inventory.push(this.rowInst(r));
       const income = Math.floor(Number(r.price) * 0.95);
       this.savePlayer(p);
       this.withData(String(r.seller), (data) => { data.gold = Math.floor(data.gold) + income; });

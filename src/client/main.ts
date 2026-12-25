@@ -1,7 +1,12 @@
 import Phaser from "phaser";
-import { ITEMS, SLOT_NAMES, EQUIP_SLOTS, deriveStats, itemName } from "../shared/items";
+import {
+  ITEMS, SLOT_NAMES, EQUIP_SLOTS, deriveStats, itemName,
+  QUALITY_NAMES, MAX_PLUS, affixText, enhanceCost,
+} from "../shared/items";
 import type { DerivedStats, EquipSlot, ItemInstance } from "../shared/items";
-import { GameScene, bridge } from "./game";
+import { MAP, MAP_W, MAP_H, TILE, T, inBossArea, SHRINE_POS_LIST, CHEST_POS, SEALS, SEAL_POS, defaultFlags, TOTEM_POS } from "../shared/map";
+import type { WorldFlags } from "../shared/map";
+import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./textures";
 import { sfx } from "./audio";
 
@@ -30,6 +35,7 @@ let mp = 0;
 let stats: DerivedStats = deriveStats([], {});
 let opened: string[] = [];
 let bossKills = 0;
+let bounty: any = null;
 let party: any = null;
 let trade: any = null;
 let market: any[] = [];
@@ -37,6 +43,9 @@ let online: string[] = [];
 let wasDead = false;
 let spellReadyAt = 0;
 let dashReadyAt = 0;
+let flags: WorldFlags = defaultFlags();
+let bossClears: string[] = [];
+let waygates: string[] = ["village"];
 
 // ---------- helpers ----------
 function iconFor(itemId: string | null | undefined, size = 30): HTMLElement {
@@ -52,6 +61,21 @@ function iconFor(itemId: string | null | undefined, size = 30): HTMLElement {
   im.style.width = `${size}px`; im.style.height = `${size}px`;
   return im;
 }
+
+function instName(inst: ItemInstance | null | undefined): string {
+  if (!inst) return "";
+  const def = ITEMS[inst.itemId];
+  return `${def ? def.name : inst.itemId}${inst.plus ? ` +${inst.plus}` : ""}`;
+}
+
+function qualitySpan(q: number | undefined): HTMLElement | null {
+  if (!q) return null;
+  return el("span", `quality q-${q}`, QUALITY_NAMES[q] ?? "精良");
+}
+
+const BOUNTY_NAMES: Record<string, string> = {
+  slime: "绿色史莱姆", wolf: "森林狼", skeleton: "遗迹骷髅兵", archer: "遗迹弓手", troll: "森林巨魔", boss: "遗迹守卫·摩洛克",
+};
 
 function localPlayer(): any | null {
   if (!username || !snapshot?.players) return null;
@@ -93,6 +117,12 @@ function send(msg: any) {
     return true;
   }
   return false;
+}
+
+function syncFlags(f: any) {
+  flags = { ...defaultFlags(), ...(f || {}) };
+  bridge.flags = { ...flags };
+  if (bridge.scene) bridge.scene.applyFlags(flags);
 }
 
 // ---------- boot ----------
@@ -313,7 +343,7 @@ function onMessage(msg: any) {
       break;
     case "s":
       snapshot = msg;
-      if (msg.flags) bridge.scene?.applyFlags(msg.flags);
+      if (msg.flags) syncFlags(msg.flags);
       bridge.scene?.applySnapshot(msg);
       updateDeathState();
       updateHud();
@@ -357,8 +387,7 @@ function onMessage(msg: any) {
       break;
     case "flags":
       if (msg.flags) {
-        if (bridge.scene) bridge.scene.applyFlags(msg.flags);
-        else bridge.flags = { vines: !!msg.flags.vines, boulder: !!msg.flags.boulder };
+        syncFlags(msg.flags);
         updateHud();
       }
       break;
@@ -366,7 +395,7 @@ function onMessage(msg: any) {
       bridge.scene?.playFx(msg);
       if (msg.user === username) {
         if (msg.kind === "dash") dashReadyAt = Date.now() + 1000;
-        if (msg.kind === "cast" || msg.kind === "heal" || msg.kind === "blink") {
+        if (msg.kind === "cast" || msg.kind === "heal" || msg.kind === "blink" || msg.kind === "chain" || msg.kind === "novaSpell") {
           const inst = inventory.find((i) => i.uid === equipped.spell);
           const sp = inst ? ITEMS[inst.itemId]?.spell : null;
           if (sp) spellReadyAt = Date.now() + sp.cd * 1000;
@@ -391,6 +420,10 @@ function applySync(msg: any) {
   if (typeof msg.mp === "number") mp = msg.mp;
   opened = Array.isArray(msg.opened) ? msg.opened : [];
   bossKills = Number(msg.bossKills) || 0;
+  if (Array.isArray(msg.bossClears)) bossClears = msg.bossClears;
+  if (Array.isArray(msg.waygates)) waygates = msg.waygates;
+  if (msg.flags) syncFlags(msg.flags);
+  bounty = msg.bounty || null;
   if ("party" in msg) { party = msg.party || null; renderParty(); }
   bridge.opened = [...opened];
   bridge.scene?.setOpened(opened);
@@ -400,6 +433,7 @@ function applySync(msg: any) {
   else if (currentModal === "trade") renderTrade();
   else if (currentModal === "market") renderMarket();
   else if (currentModal === "social") renderSocial();
+  else if (currentModal === "bounty") renderBounty();
 }
 
 // ---------- HUD ----------
@@ -432,12 +466,15 @@ function updateHud() {
   const spInst = inventory.find((i) => i.uid === equipped.spell);
   $("spellName").textContent = spInst ? itemName(spInst.itemId) : "未装备法术";
 
-  const boss = (snapshot?.enemies || []).find((e: any) => e.type === "boss");
+  const BOSS_TYPES = ["boss", "mireboss", "caveboss"];
+  const boss = (snapshot?.enemies || []).find((e: any) => !e.dead && BOSS_TYPES.includes(e.type) && !!me && inBossArea(e.type, me.x, me.y));
   const bossBar = $("bossBar");
-  if (boss && !boss.dead) {
+  if (boss) {
     bossBar.classList.remove("hidden");
     const pct = Math.max(0, Math.min(100, (boss.hp / Math.max(1, boss.maxHp)) * 100));
     $("bossFill").style.width = `${pct}%`;
+    const bossName = bossBar.querySelector(".boss-name");
+    if (bossName) bossName.textContent = `${ENEMY_NAMES[boss.type] ?? "首领"}　阶段 ${boss.phase ?? 1}`;
     $("bossText").textContent = `${Math.ceil(boss.hp)} / ${boss.maxHp}`;
   } else {
     bossBar.classList.add("hidden");
@@ -445,10 +482,68 @@ function updateHud() {
 
   let hint: string;
   if (!opened.includes("forest1")) hint = "目标：往南进入迷雾森林，找到宝箱按 E 打开，拿到火球术。";
-  else if (!bridge.flags.vines) hint = "目标：到东边遗迹入口，用法术烧开藤蔓（Q / 右键）。";
-  else if (bossKills < 1) hint = "目标：穿过遗迹，在深处击败“遗迹守卫·摩洛克”。";
+  else if (!flags.vines) hint = "目标：到东边遗迹入口，用法术烧开藤蔓（Q / 右键）。";
+  else if (!bossClears.includes("boss")) hint = "目标：穿过遗迹，在深处击败“遗迹守卫·摩洛克”。";
+  else if (!flags.mireGate) hint = "目标：沿村南林道进入腐沼湿地，找到腐沼图腾按 E 转动，退去南部荆棘。";
+  else if (!bossClears.includes("mireboss")) hint = "目标：进入腐沼南部的荆棘门，击败“腐沼领主·格鲁姆”。";
+  else if (!(flags.seal1 && flags.seal2 && flags.seal3)) hint = "目标：从古树秘境东侧进入龙眠洞窟，按 E 点亮三座符文石柱。";
+  else if (!bossClears.includes("caveboss")) hint = "目标：穿过符文门，在龙眠洞窟深处击败“地脉守卫·泰坦”。";
   else hint = "主线完成！可挑战竞技场、拍卖行，或刷装备尝试不同构筑。";
   if ($("questHint").textContent !== hint) $("questHint").textContent = hint;
+  drawMinimap();
+}
+
+const MINI_COLORS: Record<number, string> = {
+  [T.Grass]: "#2c5a3c", [T.Dirt]: "#7a5c3e", [T.Stone]: "#5d6470", [T.Water]: "#2b5d8a",
+  [T.Tree]: "#17331f", [T.Wall]: "#24272e", [T.Vine]: "#3f8f4f", [T.Crack]: "#5d6470",
+  [T.Sand]: "#b99b5f", [T.Flower]: "#3d7349", [T.Thorn]: "#1f4a2c", [T.RuneGate]: "#3f6fa8",
+};
+
+function drawMinimap() {
+  const cv = document.getElementById("minimapCanvas") as HTMLCanvasElement | null;
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  if (!ctx) return;
+  const s = cv.width / MAP_W;
+  ctx.imageSmoothingEnabled = false;
+  for (let ty = 0; ty < MAP_H; ty++) {
+    for (let tx = 0; tx < MAP_W; tx++) {
+      let t: number = MAP[ty][tx];
+      if (t === T.Vine && flags.vines) t = T.Dirt;
+      if (t === T.Crack && flags.boulder) t = T.Stone;
+      if (t === T.Thorn && flags.mireGate) t = T.Grass;
+      if (t === T.RuneGate && flags.caveGate) t = T.Stone;
+      ctx.fillStyle = MINI_COLORS[t] ?? "#2c5a3c";
+      ctx.fillRect(Math.floor(tx * s), Math.floor(ty * s), Math.ceil(s), Math.ceil(s));
+    }
+  }
+  const dot = (wx: number, wy: number, color: string, size = 3, border = "#000") => {
+    const x = Math.round((wx / TILE) * s - size / 2);
+    const y = Math.round((wy / TILE) * s - size / 2);
+    ctx.fillStyle = border;
+    ctx.fillRect(x - 1, y - 1, size + 2, size + 2);
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, size, size);
+  };
+  // 神龛、宝箱、封印石柱与图腾
+  for (const s of SHRINE_POS_LIST) dot(s.x, s.y, waygates.includes(s.id) ? "#8fd3ff" : "#4a6f8a", 3);
+  for (const c of CHEST_POS) if (!opened.includes(c.id)) dot(c.x, c.y, "#ffd166", 3);
+  SEALS.forEach((s, i) => {
+    dot(SEAL_POS[i].x, SEAL_POS[i].y, flags[s.id] ? "#8fe9ff" : "#586b82", 2);
+  });
+  dot(TOTEM_POS.x, TOTEM_POS.y, flags.mireGate ? "#b07cff" : "#d8b4fe", 2);
+  // 敌人
+  for (const e of snapshot?.enemies || []) {
+    if (e.dead) continue;
+    if (e.isBoss) dot(e.x, e.y, "#ff4d4d", 4);
+    else dot(e.x, e.y, e.elite ? "#ff9f43" : "#e87461", 2, "rgba(0,0,0,0.5)");
+  }
+  // 玩家
+  for (const p of snapshot?.players || []) {
+    if (p.dead) continue;
+    if (p.name === username) dot(p.x, p.y, "#ffe066", 4, "#000");
+    else dot(p.x, p.y, "#7fe7ff", 3, "#000");
+  }
 }
 
 function renderGearMini() {
@@ -525,13 +620,15 @@ function openModal(kind: string) {
   currentModal = kind;
   const modal = $("modal");
   modal.classList.remove("hidden");
-  const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", help: "操作说明" };
+  const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明" };
   $("modalTitle").textContent = titles[kind] || "";
   refreshEnabled();
   if (kind === "inventory") renderInventory();
   else if (kind === "social") { renderSocial(); send({ t: "social", action: "list" }); }
   else if (kind === "trade") renderTrade();
   else if (kind === "market") { renderMarket(); send({ t: "market", action: "list" }); }
+  else if (kind === "bounty") renderBounty();
+  else if (kind === "travel") renderTravel();
   else if (kind === "help") renderHelp();
 }
 
@@ -540,6 +637,28 @@ function closeModal() {
   $("modal").classList.add("hidden");
   $("modalBody").innerHTML = "";
   refreshEnabled();
+}
+
+function renderTravel() {
+  if (currentModal !== "travel") return;
+  const body = $("modalBody");
+  body.innerHTML = "";
+  body.appendChild(el("p", "hint", "传送：在神龛按 E 休息会点亮它并解锁为传送目的地。传送后有 1.5 秒保护；决斗中无法传送。"));
+  const list = el("div", "bag-list");
+  for (const s of SHRINE_POS_LIST) {
+    const unlocked = waygates.includes(s.id);
+    const row = el("div", "bag-item");
+    const info = el("div", "item-info");
+    info.appendChild(el("div", "item-name", s.name));
+    info.appendChild(el("div", "item-desc", unlocked ? "已点亮 · 可作为传送目的地" : "尚未点亮：亲自到该神龛按 E 休息"));
+    row.appendChild(info);
+    const btn = el("button", "btn small", unlocked ? "传送" : "未解锁") as HTMLButtonElement;
+    btn.disabled = !unlocked || isDead();
+    btn.onclick = () => { if (!connected || isDead() || !unlocked) return; send({ t: "travel", id: s.id }); closeModal(); };
+    row.appendChild(btn);
+    list.appendChild(row);
+  }
+  body.appendChild(list);
 }
 
 function renderInventory() {
@@ -559,10 +678,14 @@ function renderInventory() {
     const row = el("div", "equip-slot");
     row.appendChild(iconFor(def?.id, 36));
     const info = el("div", "item-info");
-    info.appendChild(el("div", "item-name", `${SLOT_NAMES[slot]}：${def ? def.name : "空"}`));
-    info.appendChild(el("div", "item-desc", def ? def.desc : slot === "spell" ? "未装备法术。宝箱里可以找到火球术、治愈之光与闪现。" : "未装备"));
+    const eqName = el("div", "item-name", `${SLOT_NAMES[slot]}：${def ? instName(inst) : "空"}`);
+    const eqQ = qualitySpan(inst?.q);
+    if (eqQ) eqName.appendChild(eqQ);
+    info.appendChild(eqName);
+    const eqDesc = def ? def.desc + (inst?.affixes?.length ? ` ｜ ${inst.affixes.map(affixText).join("、")}` : "") : slot === "spell" ? "未装备法术。宝箱里可以找到火球术、治愈之光、闪现、连锁闪电与霜爆。" : "未装备";
+    info.appendChild(el("div", "item-desc", eqDesc));
     row.appendChild(info);
-    if (slot === "spell" && def) {
+    if (def) {
       const off = el("button", "btn small", "卸下");
       off.onclick = () => send({ t: "equip", uid: null, slot });
       row.appendChild(off);
@@ -573,7 +696,7 @@ function renderInventory() {
   left.appendChild(el("h3", "", "当前属性"));
   const stBox = el("div", "stats");
   const statRows: [string, string][] = [
-    ["武器伤害", `${st.dmg}${st.projectile ? "（奥术飞弹）" : ""}`],
+    ["武器伤害", `${st.dmg}${st.projectile === "arrow" ? "（箭矢）" : st.projectile === "bolt" ? "（奥术飞弹）" : ""}`],
     ["攻击间隔", `${st.cd.toFixed(2)} 秒`],
     ["暴击率", `${Math.round((st.crit || 0) * 100)}%`],
     ["攻击距离", st.projectile ? "远程" : `${Math.round(st.range || 0)} 码`],
@@ -582,6 +705,7 @@ function renderInventory() {
     ["减伤", `${Math.round((st.dr || 0) * 100)}%`],
     ["闪避", `${Math.round((st.dodge || 0) * 100)}%`],
     ["吸血", `${Math.round((st.lifesteal || 0) * 100)}%`],
+    ["濒死增伤", `${Math.round((st.lowHpBonus || 0) * 100)}%`],
     ["移动速度", `${Math.round(st.speed || 0)}`],
     ["法力回复", `${st.manaRegen}/秒`],
     ["法术强度", `×${(st.spellPower || 1).toFixed(2)}`],
@@ -589,6 +713,11 @@ function renderInventory() {
   for (const [k, v] of statRows) {
     const r = el("div", "stat-row");
     r.append(el("span", "muted", k), el("span", "stat-val", v));
+    stBox.appendChild(r);
+  }
+  if (st.slow && st.slowMs) {
+    const r = el("div", "stat-row");
+    r.append(el("span", "muted", "命中减速"), el("span", "stat-val", `${Math.round(st.slow * 100)}% · ${(st.slowMs / 1000).toFixed(1)} 秒`));
     stBox.appendChild(r);
   }
   left.appendChild(stBox);
@@ -607,13 +736,28 @@ function renderInventory() {
     row.appendChild(iconFor(def.id, 34));
     const info = el("div", "item-info");
     const nm = el("div", "item-name");
-    nm.append(el("span", "", def.name), el("span", `slot-tag slot-${def.slot}`, SLOT_NAMES[def.slot]));
+    nm.append(el("span", "", instName(inst)));
+    const qs = qualitySpan(inst.q);
+    if (qs) nm.appendChild(qs);
+    nm.appendChild(el("span", `slot-tag slot-${def.slot}`, SLOT_NAMES[def.slot]));
     info.appendChild(nm);
     info.appendChild(el("div", "item-desc", def.desc));
+    if (inst.affixes?.length) info.appendChild(el("div", "affix-line", inst.affixes.map(affixText).join(" · ")));
+    if (def.slot !== "spell") {
+      const plus = inst.plus || 0;
+      const er = el("div", "enhance-row");
+      const cost = enhanceCost(inst);
+      er.appendChild(el("span", "muted small-text", plus >= MAX_PLUS ? `已强化至 +${MAX_PLUS}` : `强化 +${plus + 1}：${cost} 金币`));
+      const eb = el("button", "btn small", "强化") as HTMLButtonElement;
+      eb.disabled = plus >= MAX_PLUS || gold < cost;
+      eb.title = plus >= MAX_PLUS ? "已达最大强化等级" : `花费 ${cost} 金币提升一阶强化`;
+      eb.onclick = () => send({ t: "enhance", uid: inst.uid });
+      er.appendChild(eb);
+      info.appendChild(er);
+    }
     row.appendChild(info);
-    const btn = el("button", "btn small", isEquipped ? "已装备" : "装备") as HTMLButtonElement;
-    btn.disabled = isEquipped;
-    if (!isEquipped) btn.onclick = () => send({ t: "equip", uid: inst.uid, slot: def.slot });
+    const btn = el("button", "btn small", isEquipped ? "卸下" : "装备");
+    btn.onclick = () => isEquipped ? send({ t: "equip", uid: null, slot: def.slot }) : send({ t: "equip", uid: inst.uid, slot: def.slot });
     row.appendChild(btn);
     bag.appendChild(row);
   }
@@ -716,7 +860,7 @@ function renderTrade() {
     const inst = inventory.find((i) => i.uid === uid);
     if (!inst) continue;
     const row = el("div", "trade-item");
-    row.append(iconFor(inst.itemId, 26), el("span", "", itemName(inst.itemId)));
+    row.append(iconFor(inst.itemId, 26), el("span", "", instName(inst)));
     const rm = el("button", "btn small", "移除");
     rm.onclick = () => {
       const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
@@ -745,7 +889,7 @@ function renderTrade() {
   if (!candidates.length) bag.appendChild(el("p", "muted", "没有可加入的物品。"));
   for (const inst of candidates) {
     const row = el("div", "trade-item");
-    row.append(iconFor(inst.itemId, 26), el("span", "", itemName(inst.itemId)));
+    row.append(iconFor(inst.itemId, 26), el("span", "", instName(inst)));
     const add = el("button", "btn small", "加入");
     add.onclick = () => {
       const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
@@ -801,7 +945,7 @@ function renderMarket() {
     sel.appendChild(o);
   } else {
     for (const inst of sellable) {
-      const o = el("option", "", `${itemName(inst.itemId)}（${SLOT_NAMES[ITEMS[inst.itemId]?.slot || "weapon"]}）`);
+      const o = el("option", "", `${instName(inst)}${inst.q ? `（${QUALITY_NAMES[inst.q]}）` : ""}（${SLOT_NAMES[ITEMS[inst.itemId]?.slot || "weapon"]}）`);
       o.value = inst.uid;
       sel.appendChild(o);
     }
@@ -828,8 +972,13 @@ function renderMarket() {
     const row = el("div", "market-row");
     row.appendChild(iconFor(def ? l.itemId : null, 32));
     const info = el("div", "item-info");
-    info.appendChild(el("div", "item-name", def ? def.name : "未知道具"));
+    const ln = el("div", "item-name");
+    ln.append(el("span", "", def ? `${def.name}${l.plus ? ` +${l.plus}` : ""}` : "未知道具"));
+    const lq = qualitySpan(l.q);
+    if (lq) ln.appendChild(lq);
+    info.appendChild(ln);
     info.appendChild(el("div", "item-desc", `卖家：${l.seller}`));
+    if (Array.isArray(l.affixes) && l.affixes.length) info.appendChild(el("div", "affix-line", l.affixes.map(affixText).join(" · ")));
     row.appendChild(info);
     const rightBox = el("div", "market-right");
     rightBox.appendChild(el("div", "price-tag", `${l.price} 金币`));
@@ -849,6 +998,36 @@ function renderMarket() {
   body.appendChild(list);
 }
 
+function renderBounty() {
+  if (currentModal !== "bounty") return;
+  const body = $("modalBody");
+  body.innerHTML = "";
+  body.appendChild(el("p", "hint", "赏金悬赏：击败指定怪物推进进度，在线队友击杀也计入。完成后领取金币，并自动刷新下一份悬赏。"));
+  if (!bounty) {
+    body.appendChild(el("p", "muted", "正在获取悬赏信息……"));
+    return;
+  }
+  const b = bounty;
+  const label = ENEMY_NAMES[b.type] || BOUNTY_NAMES[b.type] || b.type;
+  const need = Math.max(1, Number(b.need) || 1);
+  const have = Math.min(need, Math.max(0, Number(b.have) || 0));
+  const card = el("section", "bounty-card");
+  card.appendChild(el("h3", "", `悬赏 #${Number(b.index) + 1} · 讨伐 ${label}`));
+  card.appendChild(el("p", "", `进度：${have} / ${need}`));
+  const bar = el("div", "bounty-bar");
+  const fill = el("div", "bounty-fill");
+  fill.style.width = `${Math.round((have / need) * 100)}%`;
+  bar.appendChild(fill);
+  card.appendChild(bar);
+  card.appendChild(el("p", "bounty-reward", `赏金：${b.gold} 金币`));
+  const done = have >= need;
+  const btn = el("button", "btn primary", done ? `领取 ${b.gold} 金币` : "尚未完成") as HTMLButtonElement;
+  btn.disabled = !done;
+  btn.onclick = () => send({ t: "bounty", action: "claim" });
+  card.appendChild(btn);
+  body.appendChild(card);
+}
+
 function renderHelp() {
   const body = $("modalBody");
   body.innerHTML = `
@@ -859,15 +1038,21 @@ function renderHelp() {
       <li><b>鼠标左键 / J</b> 普通攻击（消耗武器攻击间隔，可暴击）。</li>
       <li><b>Q / 鼠标右键</b> 施放已装备的法术（消耗法力，有冷却）。</li>
       <li><b>空格</b> 翻滚冲刺，短暂无敌，冷却 1 秒。</li>
-      <li><b>E</b> 交互：打开宝箱、在神龛休息。靠近时会有提示。</li>
+      <li><b>E</b> 交互：打开宝箱、在神龛休息、点亮符文石柱、转动图腾。靠近时会有提示。</li>
+      <li>右上角<b>小地图</b>显示宝箱、神龛、敌人、Boss 与队友的位置。</li>
       <li><b>回车</b> 聊天；<code>/w 玩家名 内容</code> 私聊；<code>/p 内容</code> 队伍频道。</li>
     </ul>
     <h3>世界规则</h3>
     <ul>
       <li>所有玩家在同一片大世界。晨风村是安全区（不会受伤）。</li>
-      <li>神龛按 E 可回满生命/法力并设为存档点；死亡后约 2 秒在存档点复活，<b>不掉落装备与金币</b>。</li>
+      <li>神龛按 E 可回满生命/法力并设为存档点、点亮传送目的地；左下“传送”面板可在已点亮的神龛间传送。死亡后约 2 秒在存档点复活，<b>不掉落装备与金币</b>。</li>
       <li>宝箱奖励每位玩家独立一份；Boss 全服共享血量，附近人数越多血量越高。参与击败 Boss 的玩家及在线队友都能拿到奖励。</li>
-      <li>Boss 半血后会释放环形弹幕，注意翻滚躲避。</li>
+      <li>部分野怪是带词缀的精英：<b>狂暴</b>（残血后加速且伤害提高）、<b>壁垒</b>（青色护盾，脱战后恢复）、<b>唤群</b>（周期召唤小狼）。击败精英会掉落高级装备。</li>
+      <li>遗迹弓手会远程放箭，注意走位或贴近；Boss 房间内的 <b>遗迹守卫·摩洛克</b> 分三阶段：二阶段起释放环形弹幕与扇形吐息，三阶段还会召唤援军。</li>
+      <li>Boss 技能前地面会出现<b>红圈或扇形预警</b>，内圈缩到边缘时命中；及时走出范围或用翻滚的无敌帧躲避。</li>
+      <li>宝箱与精英掉落的装备带<b>品质与随机词条</b>（精良/稀有/史诗），同一件装备可以有不同词条；装备可在背包消耗金币<b>强化</b>，最高 +5。法术不会重复获得，重复法术转为 50 金币。</li>
+      <li>新法术：<b>连锁闪电</b>在多个敌人之间弹射，<b>霜爆</b>范围伤害并减速；<b>寒霜法杖</b>普攻自带减速。<b>风暴长弓</b>与遗迹弓手一样发射箭矢，伤害受距离影响。</li>
+      <li><b>悬赏</b>：点击左下“悬赏”查看当前目标，击败指定怪物推进进度（在线队友击杀也计入），完成后领取金币并刷新下一份悬赏。</li>
     </ul>
     <h3>推荐冒险路线</h3>
     <ol>
@@ -875,6 +1060,9 @@ function renderHelp() {
       <li>往东到遗迹入口，对准藤蔓按 Q 或右键施放火球，藤蔓会永久烧毁（全服生效）。</li>
       <li>往东南深入森林，击败 <b>森林巨魔</b> 可获得 <b>裂岩巨剑</b> 等装备；用巨剑攻击古树秘境入口的裂纹巨岩，可打开 <b>古树秘境</b> 宝箱（影纹斗篷、治愈之光）。</li>
       <li>穿过遗迹通道，在竞技场南侧的遗迹大厅击败 <b>遗迹守卫·摩洛克</b>，获得 <b>炎心法杖、骑士板甲、狂战之戒</b>。</li>
+      <li><b>腐沼湿地</b>：沿村南林道直行到湿地入口，按 E 转动 <b>腐沼图腾</b> 退去南部荆棘；南半部有 <b>腐沼宝箱</b> 与首领 <b>腐沼领主·格鲁姆</b>（首杀奖励寒霜法杖、秘法长袍、霜爆）。</li>
+      <li><b>龙眠洞窟</b>：从古树秘境东侧的石路进入，点亮三座 <b>符文石柱</b> 开启符文门；南半部有龙眠宝箱与首领 <b>地脉守卫·泰坦</b>（首杀奖励连锁闪电、龙鳞甲、饮血者）。</li>
+      <li>三处首领都有 <b>首杀奖励</b>，重复击杀也有金币与随机精良装备；每个新区域入口附近都有可点亮的 <b>神龛</b>。</li>
       <li>装备可随时在背包切换，4 个槽位：武器、护甲、饰品、法术。</li>
     </ul>
     <h3>社交</h3>

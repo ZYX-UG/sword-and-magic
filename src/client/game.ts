@@ -1,6 +1,8 @@
 import Phaser from "phaser";
 import {
-  MAP, MAP_W, MAP_H, TILE, T, CHEST_POS, SHRINE_POS, VINE_TILES, CRACK_TILE, ARENA,
+  MAP, MAP_W, MAP_H, TILE, T, CHEST_POS, VINE_TILES, CRACK_TILE, ARENA,
+  SHRINE_POS_LIST, SEALS, SEAL_POS, TOTEM_POS, MIRE_GATE, CAVE_GATE,
+  WorldFlags, defaultFlags,
 } from "../shared/map";
 import { ITEMS } from "../shared/items";
 import { createTileTextures, createSpriteTextures, paletteIndex } from "./textures";
@@ -12,7 +14,7 @@ export interface GameBridge {
   localName: string | null;
   enabled: boolean;
   opened: string[];
-  flags: { vines: boolean; boulder: boolean };
+  flags: WorldFlags;
   snapshot: any | null;
   pointer: { x: number; y: number };
   pad: { up: boolean; down: boolean; left: boolean; right: boolean };
@@ -24,7 +26,7 @@ export const bridge: GameBridge = {
   localName: null,
   enabled: false,
   opened: [],
-  flags: { vines: false, boulder: false },
+  flags: defaultFlags(),
   snapshot: null,
   pointer: { x: window.innerWidth / 2, y: window.innerHeight / 2 },
   pad: { up: false, down: false, left: false, right: false },
@@ -35,6 +37,15 @@ interface PlayerView {
   sprite: Phaser.GameObjects.Image;
   label: Phaser.GameObjects.Text;
   ring?: Phaser.GameObjects.Ellipse;
+  base: string;
+  dir: Dir;
+  animT: number;
+  moving: boolean;
+  px: number;
+  py: number;
+  actionUntil: number;
+  hurtUntil: number;
+  prevHp: number;
   tx: number;
   ty: number;
   data: any;
@@ -42,9 +53,56 @@ interface PlayerView {
 
 interface EnemyView {
   sprite: Phaser.GameObjects.Image;
+  label?: Phaser.GameObjects.Text;
+  base: string;
+  dir: Dir;
+  animT: number;
+  moving: boolean;
+  px: number;
+  py: number;
+  actionUntil: number;
+  hurtUntil: number;
+  prevHp: number;
   tx: number;
   ty: number;
   data: any;
+}
+
+type Dir = "down" | "left" | "right" | "up";
+
+interface TelegraphView {
+  x: number;
+  y: number;
+  radius: number;
+  arc: number;
+  aim: number;
+  skill: string;
+  start: number;
+  dur: number;
+  burstAt: number;
+}
+
+const AFFIX_NAMES: Record<string, string> = { berserk: "狂暴", shield: "壁垒", summoner: "唤群" };
+export const ENEMY_NAMES: Record<string, string> = {
+  slime: "森林史莱姆", skeleton: "遗迹骷髅兵", troll: "森林巨魔", boss: "遗迹守卫·摩洛克",
+  wolf: "森林狼", archer: "遗迹弓手", miretoad: "沼泽蟾蜍", wisp: "磷火", mireboss: "腐沼领主·格鲁姆",
+  bat: "洞穴蝠", golem: "符文魔像", caveboss: "地脉守卫·泰坦",
+};
+const DEATH_COLORS: Record<string, number> = {
+  slime: 0x7dffb2, skeleton: 0xe6e0cf, troll: 0x8aff9b, wolf: 0xaab4c0, archer: 0xc49bff,
+};
+
+function enemyDisplayName(e: any): string {
+  const name = ENEMY_NAMES[e.type] ?? e.name ?? e.type;
+  if (e.summonedBy) return `${name}（召唤）`;
+  const affix = AFFIX_NAMES[e.affix];
+  return affix ? `${affix}·${name}` : name;
+}
+
+function dirFromVector(dx: number, dy: number, fallback: Dir): Dir {
+  if (Math.abs(dx) < 0.05 && Math.abs(dy) < 0.05) return fallback;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx > 0 ? "right" : "left";
+  return dy > 0 ? "down" : "up";
 }
 
 interface ProjView {
@@ -67,7 +125,12 @@ export class GameScene extends Phaser.Scene {
   private chestSprites = new Map<string, Phaser.GameObjects.Image>();
   private vineSprites: Phaser.GameObjects.Image[] = [];
   private boulderSprite?: Phaser.GameObjects.Image;
+  private gateSprites: Phaser.GameObjects.Image[] = [];
+  private sealSprites: Phaser.GameObjects.Image[] = [];
+  private totemSprite?: Phaser.GameObjects.Image;
   private local?: PlayerView;
+  private telegraphs = new Map<number, TelegraphView>();
+  private telegraphGfx!: Phaser.GameObjects.Graphics;
   private held = new Set<string>();
   private actionQueue = new Set<string>();
   private bars!: Phaser.GameObjects.Graphics;
@@ -111,6 +174,10 @@ export class GameScene extends Phaser.Scene {
     this.projectiles.clear();
     this.chestSprites.clear();
     this.vineSprites = [];
+    this.gateSprites = [];
+    this.sealSprites = [];
+    this.totemSprite = undefined;
+    this.telegraphs.clear();
     this.openedSeen = new Set();
     this.local = undefined;
 
@@ -118,6 +185,7 @@ export class GameScene extends Phaser.Scene {
     createSpriteTextures(this);
     this.buildGround();
     this.buildProps();
+    this.telegraphGfx = this.add.graphics().setDepth(1200);
 
     this.bars = this.add.graphics().setDepth(5400);
     this.hurtOverlay = this.add.rectangle(0, 0, this.scale.width, this.scale.height, 0xff2a2a, 0.2)
@@ -172,7 +240,8 @@ export class GameScene extends Phaser.Scene {
         const v = (tx * 7 + ty * 13) % 3;
         let key = `t_grass_${v}`;
         if (t === T.Dirt || t === T.Vine) key = `t_dirt_${v}`;
-        else if (t === T.Stone || t === T.Crack) key = `t_stone_${v}`;
+        else if (t === T.Stone || t === T.Crack || t === T.RuneGate) key = `t_stone_${v}`;
+        else if (t === T.Thorn) key = `t_grass_${v}`;
         else if (t === T.Sand) key = `t_sand_${v}`;
         else if (t === T.Water) key = `t_water_${v}`;
         else if (t === T.Wall) key = `t_wall_${v}`;
@@ -232,8 +301,24 @@ export class GameScene extends Phaser.Scene {
     const bx = CRACK_TILE.tx * TILE + 16, by = CRACK_TILE.ty * TILE + 22;
     this.boulderSprite = this.add.image(bx, by, "boulder").setOrigin(0.5, 0.8).setDepth(by);
     // 神龛
-    this.add.image(SHRINE_POS.x, SHRINE_POS.y + 8, "shrine").setOrigin(0.5, 0.8).setDepth(SHRINE_POS.y + 8);
-    this.add.ellipse(SHRINE_POS.x, SHRINE_POS.y + 12, 52, 20, 0x8fd3ff, 0.12).setDepth(SHRINE_POS.y - 1);
+    for (const s of SHRINE_POS_LIST) {
+      this.add.image(s.x, s.y + 8, "shrine").setOrigin(0.5, 0.8).setDepth(s.y + 8);
+      this.add.ellipse(s.x, s.y + 12, 52, 20, 0x8fd3ff, 0.12).setDepth(s.y - 1);
+    }
+    // 区域门：腐沼荆棘与洞窟符文门
+    for (let tx = MIRE_GATE.x0; tx <= MIRE_GATE.x1; tx++) {
+      const x = tx * TILE + 16, y = MIRE_GATE.ty * TILE + 16;
+      this.gateSprites.push(this.add.image(x, y, "thorn").setDepth(MIRE_GATE.ty * TILE + 24));
+    }
+    for (let tx = CAVE_GATE.x0; tx <= CAVE_GATE.x1; tx++) {
+      const x = tx * TILE + 16, y = CAVE_GATE.ty * TILE + 16;
+      this.gateSprites.push(this.add.image(x, y, "rune_gate").setDepth(CAVE_GATE.ty * TILE + 24));
+    }
+    // 符文石柱与腐沼图腾
+    for (const s of SEAL_POS) {
+      this.sealSprites.push(this.add.image(s.x, s.y + 6, "seal_off").setOrigin(0.5, 0.82).setDepth(s.y + 6));
+    }
+    this.totemSprite = this.add.image(TOTEM_POS.x, TOTEM_POS.y + 6, "totem").setOrigin(0.5, 0.82).setDepth(TOTEM_POS.y + 6);
     // 宝箱
     for (const c of CHEST_POS) {
       const img = this.add.image(c.x, c.y + 6, "chest").setOrigin(0.5, 0.85).setDepth(c.y + 6);
@@ -250,6 +335,9 @@ export class GameScene extends Phaser.Scene {
     label("古树秘境", 21 * TILE, 29.4 * TILE, 20);
     label("遗迹入口", 32.5 * TILE, 9.5 * TILE, 22);
     label("决斗竞技场", 21 * TILE, 1.15 * TILE, 20);
+    label("腐沼湿地", 11.5 * TILE, 40.3 * TILE, 20);
+    label("龙眠洞窟", 36 * TILE, 41.4 * TILE, 20);
+    label("地脉祭坛", 36 * TILE, 44.6 * TILE, 15);
   }
 
   // ---------- state from network ----------
@@ -277,10 +365,27 @@ export class GameScene extends Phaser.Scene {
     for (const [id, img] of this.chestSprites) img.setTexture(opened.includes(id) ? "chest_open" : "chest");
   }
 
-  applyFlags(flags: { vines: boolean; boulder: boolean }) {
-    bridge.flags = { vines: !!flags?.vines, boulder: !!flags?.boulder };
+  applyFlags(flags: Partial<WorldFlags>) {
+    bridge.flags = { ...defaultFlags(), ...(flags || {}) };
     for (const v of this.vineSprites) v.setVisible(!bridge.flags.vines);
     this.boulderSprite?.setVisible(!bridge.flags.boulder);
+    let gi = 0;
+    for (let tx = MIRE_GATE.x0; tx <= MIRE_GATE.x1; tx++) {
+      const sp = this.gateSprites[gi++];
+      if (sp) sp.setVisible(!bridge.flags.mireGate);
+    }
+    for (let tx = CAVE_GATE.x0; tx <= CAVE_GATE.x1; tx++) {
+      const sp = this.gateSprites[gi++];
+      if (sp) sp.setVisible(!bridge.flags.caveGate);
+    }
+    SEALS.forEach((s, i) => {
+      const sp = this.sealSprites[i];
+      if (sp) sp.setTexture(bridge.flags[s.id] ? "seal_on" : "seal_off");
+    });
+    if (this.totemSprite) {
+      if (bridge.flags.mireGate) this.totemSprite.setTint(0x9fe8ff);
+      else this.totemSprite.clearTint();
+    }
   }
 
   applySnapshot(s: any) {
@@ -292,16 +397,22 @@ export class GameScene extends Phaser.Scene {
       let v = this.players.get(ps.name);
       if (!v) {
         const idx = paletteIndex(ps.name);
-        const sprite = this.add.image(ps.x, ps.y, `player_${idx}`).setOrigin(0.5, 0.82);
+        const base = `player_${idx}`;
+        const sprite = this.add.image(ps.x, ps.y, `${base}_down_idle`).setOrigin(0.5, 0.82);
         const label = this.add.text(ps.x, ps.y - 36, ps.name, {
           fontFamily: FONT, fontSize: "13px", color: isLocal ? "#ffe08a" : "#eef4ff",
           stroke: "#000000", strokeThickness: 3, fontStyle: isLocal ? "bold" : "normal",
         }).setOrigin(0.5, 1).setDepth(5600);
-        v = { name: ps.name, sprite, label, tx: ps.x, ty: ps.y, data: ps };
+        v = {
+          name: ps.name, sprite, label, base, dir: "down", animT: Math.random() * 2, moving: false,
+          px: ps.x, py: ps.y, actionUntil: 0, hurtUntil: 0, prevHp: ps.hp, tx: ps.x, ty: ps.y, data: ps,
+        };
         this.players.set(ps.name, v);
         if (isLocal) this.upgradeLocal(v);
       }
       const wasDead = !!v.data.dead;
+      if (ps.hp < v.prevHp && !ps.dead) v.hurtUntil = this.time.now + 160;
+      v.prevHp = ps.hp;
       v.data = ps;
       v.tx = ps.x;
       v.ty = ps.y;
@@ -322,13 +433,27 @@ export class GameScene extends Phaser.Scene {
       aliveEnemies.add(es.id);
       let e = this.enemies.get(es.id);
       if (!e) {
-        const sprite = this.add.image(es.x, es.y, es.type).setOrigin(0.5, 0.82);
-        e = { sprite, tx: es.x, ty: es.y, data: es };
+        const base = es.type;
+        const hasFrames = this.textures.exists(`${base}_down_idle`);
+        const sprite = this.add.image(es.x, es.y, hasFrames ? `${base}_down_idle` : base).setOrigin(0.5, 0.82);
+        let label: Phaser.GameObjects.Text | undefined;
+        if (es.elite || es.affix || es.summonedBy) {
+          label = this.add.text(es.x, es.y - 40, enemyDisplayName(es), {
+            fontFamily: FONT, fontSize: "11px", color: "#ffd166", fontStyle: "bold",
+            stroke: "#000000", strokeThickness: 3,
+          }).setOrigin(0.5, 1).setDepth(5600);
+        }
+        e = {
+          sprite, label, base, dir: "down", animT: Math.random() * 2, moving: false, px: es.x, py: es.y,
+          actionUntil: 0, hurtUntil: 0, prevHp: es.hp, tx: es.x, ty: es.y, data: es,
+        };
         this.enemies.set(es.id, e);
       }
       if (e.data.dead && !es.dead) {
         e.sprite.setPosition(es.x, es.y);
       }
+      if (es.hp < e.prevHp && !es.dead) e.hurtUntil = this.time.now + 140;
+      e.prevHp = es.hp;
       e.data = es;
       e.tx = es.x;
       e.ty = es.y;
@@ -336,6 +461,7 @@ export class GameScene extends Phaser.Scene {
     for (const [id, e] of [...this.enemies]) {
       if (aliveEnemies.has(id)) continue;
       e.sprite.destroy();
+      e.label?.destroy();
       this.enemies.delete(id);
     }
     const aliveProj = new Set<number>();
@@ -343,7 +469,9 @@ export class GameScene extends Phaser.Scene {
       aliveProj.add(pr.id);
       let p = this.projectiles.get(pr.id);
       if (!p) {
-        const sprite = this.add.image(pr.x, pr.y, pr.kind).setDepth(4500).setBlendMode(Phaser.BlendModes.ADD);
+        const texKey = this.textures.exists(pr.kind) ? pr.kind : "bolt";
+        const sprite = this.add.image(pr.x, pr.y, texKey).setDepth(4500);
+        if (pr.kind !== "arrow") sprite.setBlendMode(Phaser.BlendModes.ADD);
         p = { sprite, tx: pr.x, ty: pr.y, kind: pr.kind };
         this.projectiles.set(pr.id, p);
       }
@@ -408,9 +536,11 @@ export class GameScene extends Phaser.Scene {
     try {
       switch (m.kind) {
         case "swing": {
+          const swinger = this.players.get(m.user);
+          if (swinger) swinger.actionUntil = this.time.now + 170;
           const def: any = ITEMS[m.weapon];
           const color = def?.color ? parseInt(def.color.slice(1), 16) : 0xffffff;
-          const projectileWeapon = def?.projectile === "bolt";
+          const projectileWeapon = def?.projectile === "bolt" || def?.projectile === "arrow";
           const radius = projectileWeapon ? 40 : Math.min(95, (m.range ?? 52) * 0.72);
           const arc = def?.arc ?? 1.3;
           const g = this.add.graphics({ x: m.x, y: m.y }).setDepth(4400);
@@ -428,9 +558,19 @@ export class GameScene extends Phaser.Scene {
         }
         case "hit": {
           const isLocal = m.target === localName;
+          const hitPlayer = this.players.get(m.target);
+          if (hitPlayer) hitPlayer.hurtUntil = this.time.now + 160;
+          const hitEnemy = this.enemies.get(m.target);
+          if (hitEnemy) hitEnemy.hurtUntil = this.time.now + 140;
           const crit = !!m.crit;
           const color = isLocal ? "#ff8686" : crit ? "#ffd166" : "#ffffff";
-          this.floatText(m.x + (Math.random() * 14 - 7), m.y, crit ? `${m.dmg}!` : `${m.dmg}`, color, crit ? 20 : 14);
+          const jitter = Math.random() * 14 - 7;
+          if (m.absorbed > 0) {
+            this.floatText(m.x + jitter, m.y - 14, `护盾 -${m.absorbed}`, "#7fe7ff", 12);
+          }
+          if (!m.absorbed || m.dmg > 0) {
+            this.floatText(m.x + jitter, m.y, crit ? `${m.dmg}!` : `${m.dmg}`, color, crit ? 20 : 14);
+          }
           this.burst(m.x, m.y + 6, isLocal ? 0xff7b6b : 0xffe2a0, crit ? 10 : 5, crit ? 160 : 110);
           if (isLocal) { this.hurtFlash(); sfx.play("hurt"); }
           else sfx.play(crit ? "crit" : "hit");
@@ -449,8 +589,8 @@ export class GameScene extends Phaser.Scene {
               this.cameras.main.shake(320, 0.012);
               sfx.play("bossDeath");
             } else {
-              const colors: Record<string, number> = { slime: 0x7dffb2, skeleton: 0xe6e0cf, troll: 0x8aff9b };
-              this.burst(m.x, m.y, colors[m.etype] ?? 0xffffff, m.etype === "troll" ? 26 : 14, m.etype === "troll" ? 190 : 130);
+              const heavy = m.etype === "troll" || m.etype === "wolf";
+              this.burst(m.x, m.y, DEATH_COLORS[m.etype] ?? 0xffffff, heavy ? 26 : 14, heavy ? 190 : 130);
               sfx.play("death");
             }
           } else {
@@ -461,6 +601,8 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "enemySwing": {
+          const attacker = this.enemies.get(m.id);
+          if (attacker) attacker.actionUntil = this.time.now + 240;
           const g = this.add.graphics({ x: m.x, y: m.y }).setDepth(4400);
           g.lineStyle(4, 0xff9d6b, 0.75);
           g.beginPath();
@@ -470,7 +612,45 @@ export class GameScene extends Phaser.Scene {
           sfx.play("enemySwing");
           break;
         }
+        case "enemyCast": {
+          const caster = this.enemies.get(m.id);
+          if (caster) caster.actionUntil = this.time.now + 320;
+          this.burst(m.x + Math.cos(m.aim) * 16, m.y - 8 + Math.sin(m.aim) * 16, 0xffd9a0, 6, 60);
+          sfx.play("enemySwing");
+          break;
+        }
+        case "summon": {
+          this.burst(m.x, m.y - 10, 0xb07cff, 18, 130);
+          this.floatText(m.x, m.y - 44, "召唤！", "#c9a6ff", 15);
+          sfx.play("cast");
+          break;
+        }
+        case "bossPhase": {
+          this.burst(m.x, m.y - 16, 0xff6a3d, 36, 240);
+          this.burst(m.x, m.y - 16, 0xffd166, 18, 150);
+          this.cameras.main.shake(300, 0.011);
+          sfx.play("nova");
+          break;
+        }
+        case "telegraph": {
+          this.telegraphs.set(m.id, {
+            x: m.x, y: m.y, radius: m.radius, arc: m.arc ?? 0, aim: m.aim ?? 0,
+            skill: m.skill, start: this.time.now, dur: m.dur, burstAt: 0,
+          });
+          break;
+        }
+        case "telegraphCancel": {
+          this.telegraphs.delete(m.id);
+          break;
+        }
+        case "telegraphBurst": {
+          const tg = this.telegraphs.get(m.id);
+          if (tg) { tg.burstAt = this.time.now; tg.dur = 0; }
+          break;
+        }
         case "cast": {
+          const caster = this.players.get(m.user);
+          if (caster) caster.actionUntil = this.time.now + 220;
           this.burst(m.x + Math.cos(m.aim) * 18, m.y - 8 + Math.sin(m.aim) * 18, 0xff9a3d, 10, 90);
           sfx.play("cast");
           break;
@@ -484,6 +664,8 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "heal": {
+          const healer = this.players.get(m.user);
+          if (healer) healer.actionUntil = this.time.now + 200;
           this.floatText(m.x, m.y - 28, `+${m.amount}`, "#7dffb2", 17);
           this.burst(m.x, m.y - 8, 0x7dffb2, 16, 70);
           sfx.play("heal");
@@ -519,10 +701,28 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "gate": {
-          this.burst(m.x, m.y, m.gate === "vines" ? 0xff9b3d : 0xcfd6df, 30, 200);
+          const col = m.gate === "vines" ? 0xff9b3d : m.gate === "mireGate" ? 0x8fe36b : 0x8fdcff;
+          this.burst(m.x, m.y, col, 34, 220);
           this.burst(m.x, m.y, 0xffe08a, 14, 120);
           this.cameras.main.shake(260, 0.01);
           sfx.play("gate");
+          break;
+        }
+        case "seal": {
+          this.burst(m.x, m.y - 16, 0x8fe9ff, 26, 150);
+          this.burst(m.x, m.y - 16, 0xffffff, 10, 80);
+          this.floatText(m.x, m.y - 52, `符文石柱 ${m.count ?? 1}/3`, "#8fe9ff", 15);
+          sfx.play("cast");
+          break;
+        }
+        case "travel": {
+          this.burst(m.x, m.y - 10, 0x8fe9ff, 22, 170);
+          const g = this.add.graphics().setDepth(4450);
+          g.lineStyle(3, 0x8fe9ff, 0.8);
+          g.lineBetween(m.x, m.y - 10, m.x2, m.y2 - 10);
+          this.tweens.add({ targets: g, alpha: 0, duration: 320, onComplete: () => g.destroy() });
+          this.burst(m.x2, m.y2 - 10, 0xffffff, 22, 150);
+          sfx.play("dash");
           break;
         }
         case "chest": {
@@ -539,6 +739,39 @@ export class GameScene extends Phaser.Scene {
         case "equip": {
           this.burst(m.x, m.y - 12, 0xffffff, 6, 45);
           sfx.play("equip");
+          break;
+        }
+        case "enhance": {
+          this.burst(m.x, m.y - 12, 0xffd166, 14, 90);
+          this.floatText(m.x, m.y - 44, "强化 +", "#ffe08a", 14);
+          sfx.play("trade");
+          break;
+        }
+        case "chain": {
+          const pts: any[] = Array.isArray(m.points) ? m.points : [];
+          const g = this.add.graphics().setDepth(4460);
+          for (let i = 0; i + 1 < pts.length; i++) {
+            const a = pts[i], b = pts[i + 1];
+            g.lineStyle(5, 0x4fb6ff, 0.35);
+            g.lineBetween(a.x, a.y - 10, b.x, b.y - 10);
+            g.lineStyle(2, 0xd8f6ff, 0.95);
+            g.lineBetween(a.x, a.y - 10, b.x, b.y - 10);
+          }
+          this.tweens.add({ targets: g, alpha: 0, duration: 240, onComplete: () => g.destroy() });
+          for (const pt of pts.slice(1)) this.burst(pt.x, pt.y - 10, 0x9fe8ff, 8, 70);
+          sfx.play("nova");
+          break;
+        }
+        case "novaSpell": {
+          const g = this.add.graphics({ x: m.x, y: m.y - 10 }).setDepth(4450);
+          g.lineStyle(4, 0x9fe8ff, 0.9);
+          g.strokeCircle(0, 0, 16);
+          g.fillStyle(0x7fd8ff, 0.16);
+          g.fillCircle(0, 0, 16);
+          const targetScale = Math.max(1.5, (m.radius || 120) / 16);
+          this.tweens.add({ targets: g, scale: targetScale, alpha: 0, duration: 360, ease: "Cubic.easeOut", onComplete: () => g.destroy() });
+          this.burst(m.x, m.y - 8, 0xaee9ff, 16, 120);
+          sfx.play("nova");
           break;
         }
         case "tradeDone": {
@@ -607,6 +840,7 @@ export class GameScene extends Phaser.Scene {
       }
     }
     this.actionQueue.clear();
+    const now = this.time.now;
     // 平滑玩家
     for (const v of this.players.values()) {
       const isLocal = v === this.local;
@@ -616,6 +850,13 @@ export class GameScene extends Phaser.Scene {
       const f = 1 - Math.exp(-dt * (isLocal ? 20 : 12));
       v.sprite.x += (v.tx - v.sprite.x) * f;
       v.sprite.y += (v.ty - v.sprite.y) * f;
+      const mdx = v.sprite.x - v.px;
+      const mdy = v.sprite.y - v.py;
+      v.px = v.sprite.x;
+      v.py = v.sprite.y;
+      v.moving = Math.hypot(mdx, mdy) > 0.12;
+      if (v.moving) v.dir = dirFromVector(mdx, mdy, v.dir);
+      v.animT += dt;
       v.sprite.setDepth(v.sprite.y);
       if (v.data.dead) {
         v.sprite.setAlpha(0.32);
@@ -625,6 +866,11 @@ export class GameScene extends Phaser.Scene {
         v.sprite.setAlpha(1);
         v.sprite.clearTint();
         v.label.setAlpha(1);
+        const frame = now < v.hurtUntil ? "hurt"
+          : now < v.actionUntil ? "attack"
+          : v.moving ? (Math.floor(v.animT * 8) % 2 ? "walk1" : "walk2") : "idle";
+        const key = `${v.base}_${v.dir}_${frame}`;
+        if (this.textures.exists(key) && v.sprite.texture.key !== key) v.sprite.setTexture(key);
       }
       const top = v.sprite.y - v.sprite.height * 0.82;
       v.label.setPosition(v.sprite.x, top - 8);
@@ -639,13 +885,37 @@ export class GameScene extends Phaser.Scene {
     for (const e of this.enemies.values()) {
       if (e.data.dead) {
         e.sprite.setVisible(false);
+        e.label?.setVisible(false);
         continue;
       }
       e.sprite.setVisible(true);
-      const f = 1 - Math.exp(-dt * (e.data.type === "boss" ? 11 : 12));
+      e.label?.setVisible(true);
+      const f = 1 - Math.exp(-dt * (e.data.isBoss ? 11 : 12));
       e.sprite.x += (e.tx - e.sprite.x) * f;
       e.sprite.y += (e.ty - e.sprite.y) * f;
+      const mdx = e.sprite.x - e.px;
+      const mdy = e.sprite.y - e.py;
+      e.px = e.sprite.x;
+      e.py = e.sprite.y;
+      e.moving = Math.hypot(mdx, mdy) > 0.08;
+      if ((e.data.ranged || e.data.isBoss) && e.data.engaged && Number.isFinite(e.data.aim)) {
+        const c = Math.cos(e.data.aim);
+        const s = Math.sin(e.data.aim);
+        e.dir = Math.abs(c) >= Math.abs(s) ? (c >= 0 ? "right" : "left") : (s >= 0 ? "down" : "up");
+      } else if (e.moving) {
+        e.dir = dirFromVector(mdx, mdy, e.dir);
+      }
+      e.animT += dt;
+      const frame = now < e.hurtUntil ? "hurt"
+        : now < e.actionUntil ? "attack"
+        : e.moving ? (Math.floor(e.animT * 7) % 2 ? "walk1" : "walk2") : "idle";
+      const key = `${e.base}_${e.dir}_${frame}`;
+      if (this.textures.exists(key) && e.sprite.texture.key !== key) e.sprite.setTexture(key);
       e.sprite.setDepth(e.sprite.y);
+      if (e.label) {
+        const top = e.sprite.y - e.sprite.height * 0.82;
+        e.label.setPosition(e.sprite.x, top - (e.data.hp < e.data.maxHp || (e.data.shield ?? 0) > 0 ? 18 : 6));
+      }
     }
 
     // 平滑投射物
@@ -653,19 +923,80 @@ export class GameScene extends Phaser.Scene {
       const f = 1 - Math.exp(-dt * 30);
       p.sprite.x += (p.tx - p.sprite.x) * f;
       p.sprite.y += (p.ty - p.sprite.y) * f;
+      if (p.kind === "arrow" && Math.hypot(p.tx - p.sprite.x, p.ty - p.sprite.y) > 0.5) {
+        p.sprite.setRotation(Math.atan2(p.ty - p.sprite.y, p.tx - p.sprite.x));
+      }
+    }
+
+    // Boss 技能预警
+    const tg = this.telegraphGfx;
+    tg.clear();
+    for (const [id, t] of [...this.telegraphs]) {
+      if (t.burstAt > 0) {
+        const age = now - t.burstAt;
+        if (age > 220) { this.telegraphs.delete(id); continue; }
+        const a = 0.5 * (1 - age / 220);
+        tg.fillStyle(t.skill === "breath" ? 0xff6b8a : 0xffa24d, a);
+        if (t.skill === "breath") {
+          tg.beginPath();
+          tg.moveTo(t.x, t.y);
+          tg.arc(t.x, t.y, t.radius, t.aim - t.arc / 2, t.aim + t.arc / 2);
+          tg.closePath();
+          tg.fillPath();
+        } else {
+          tg.fillCircle(t.x, t.y, t.radius);
+        }
+        continue;
+      }
+      const progress = Math.min(1, Math.max(0, (now - t.start) / Math.max(1, t.dur)));
+      const remaining = 1 - progress;
+      const color = t.skill === "breath" ? 0xff5a7a : 0xff7a3d;
+      if (t.skill === "breath") {
+        const a0 = t.aim - t.arc / 2, a1 = t.aim + t.arc / 2;
+        tg.fillStyle(color, 0.12 + 0.1 * progress);
+        tg.beginPath(); tg.moveTo(t.x, t.y); tg.arc(t.x, t.y, t.radius, a0, a1); tg.closePath(); tg.fillPath();
+        tg.fillStyle(0xffe6d6, 0.14);
+        tg.beginPath(); tg.moveTo(t.x, t.y); tg.arc(t.x, t.y, Math.max(6, t.radius * remaining), a0, a1); tg.closePath(); tg.fillPath();
+        tg.lineStyle(2, color, 0.9);
+        tg.beginPath(); tg.arc(t.x, t.y, t.radius, a0, a1); tg.strokePath();
+        tg.lineStyle(2, 0xffe6d6, 0.7);
+        tg.beginPath(); tg.arc(t.x, t.y, Math.max(6, t.radius * remaining), a0, a1); tg.strokePath();
+      } else {
+        tg.fillStyle(color, 0.12 + 0.1 * progress);
+        tg.fillCircle(t.x, t.y, t.radius);
+        tg.fillStyle(0xffe6d6, 0.1);
+        tg.fillCircle(t.x, t.y, Math.max(4, t.radius * remaining));
+        tg.lineStyle(2, color, 0.9);
+        tg.strokeCircle(t.x, t.y, t.radius);
+        tg.lineStyle(2, 0xffe6d6, 0.7);
+        tg.strokeCircle(t.x, t.y, Math.max(4, t.radius * remaining));
+      }
     }
 
     // 血条
     const g = this.bars;
     g.clear();
     for (const e of this.enemies.values()) {
-      if (e.data.dead || e.data.type === "boss") continue;
+      if (e.data.dead) continue;
+      if (e.data.maxShield > 0 && e.data.shield > 0) {
+        const cx = e.sprite.x;
+        const cy = e.sprite.y - e.sprite.height * 0.38;
+        const r = Math.max(15, e.sprite.height * 0.46);
+        g.lineStyle(3, 0x0b1d2c, 0.55);
+        g.strokeCircle(cx, cy, r);
+        g.lineStyle(2, 0x7fe7ff, 0.85);
+        g.beginPath();
+        g.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, e.data.shield / e.data.maxShield));
+        g.strokePath();
+      }
+      if (e.data.isBoss) continue;
       if (e.data.hp >= e.data.maxHp) continue;
-      const w = e.data.type === "troll" ? 44 : 28;
+      const heavy = e.data.type === "troll" || e.data.type === "wolf" || e.data.elite;
+      const w = heavy ? 40 : 28;
       const bx = e.sprite.x - w / 2;
-      const by = e.sprite.y - e.sprite.height * 0.82 - 8;
+      const by = e.sprite.y - e.sprite.height * 0.82 - (e.label ? 16 : 8);
       g.fillStyle(0x000000, 0.65); g.fillRect(bx - 1, by - 1, w + 2, 6);
-      g.fillStyle(0xe14b4b, 1); g.fillRect(bx, by, Math.max(0, w * e.data.hp / e.data.maxHp), 4);
+      g.fillStyle(e.data.elite ? 0xf0a43a : 0xe14b4b, 1); g.fillRect(bx, by, Math.max(0, w * e.data.hp / e.data.maxHp), 4);
     }
     for (const v of this.players.values()) {
       if (v === this.local || v.data.dead || v.data.hp >= v.data.maxHp) continue;
@@ -684,8 +1015,16 @@ export class GameScene extends Phaser.Scene {
         const d = Math.hypot(c.x - local.sprite.x, c.y - local.sprite.y);
         if (d < 58 && d < best) { best = d; hint = `按 E 打开${c.name}`; }
       }
-      if (best === 999 && Math.hypot(SHRINE_POS.x - local.sprite.x, SHRINE_POS.y - local.sprite.y) < 60) {
-        hint = "按 E 在神龛休息（回满状态并保存进度）";
+      if (best === 999) {
+        const shrine = SHRINE_POS_LIST.find((s) => Math.hypot(s.x - local.sprite.x, s.y - local.sprite.y) < 60);
+        if (shrine) hint = `按 E 在${shrine.name}休息（回满、存档并解锁传送）`;
+      }
+      if (best === 999) {
+        const sealIdx = SEAL_POS.findIndex((s, i) => !bridge.flags[SEALS[i].id] && Math.hypot(s.x - local.sprite.x, s.y - local.sprite.y) < 58);
+        if (sealIdx >= 0) hint = "按 E 点亮符文石柱";
+      }
+      if (best === 999 && !bridge.flags.mireGate && Math.hypot(TOTEM_POS.x - local.sprite.x, TOTEM_POS.y - local.sprite.y) < 60) {
+        hint = "按 E 转动腐沼图腾，退去南部荆棘";
       }
     }
     if (hint && local) {

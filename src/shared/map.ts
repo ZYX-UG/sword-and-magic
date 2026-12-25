@@ -1,7 +1,7 @@
 // 共享地图：客户端渲染与服务端碰撞用同一份数据
 export const TILE = 32;
 export const MAP_W = 48;
-export const MAP_H = 36;
+export const MAP_H = 56;
 
 export const T = {
   Grass: 0,
@@ -14,20 +14,40 @@ export const T = {
   Crack: 7,
   Sand: 8,
   Flower: 9,
+  Thorn: 10,
+  RuneGate: 11,
 } as const;
 
 export interface WorldFlags {
   vines: boolean;
   boulder: boolean;
+  mireGate: boolean;
+  seal1: boolean;
+  seal2: boolean;
+  seal3: boolean;
+  caveGate: boolean;
+}
+
+export function defaultFlags(): WorldFlags {
+  return { vines: false, boulder: false, mireGate: false, seal1: false, seal2: false, seal3: false, caveGate: false };
 }
 
 export const CHESTS = [
   { id: "forest1", name: "森林宝箱", tx: 8, ty: 25 },
   { id: "grove", name: "古树宝箱", tx: 22, ty: 32 },
   { id: "ruins", name: "遗迹宝箱", tx: 34, ty: 6 },
+  { id: "mire", name: "腐沼宝箱", tx: 5, ty: 51 },
+  { id: "cave", name: "龙眠宝箱", tx: 41, ty: 51 },
 ];
 
-export const SPIRIT_TILE = { tx: 8, ty: 8 }; // 存档点神龛
+export interface ShrineDef { id: string; name: string; tx: number; ty: number }
+export const SHRINES: ShrineDef[] = [
+  { id: "village", name: "晨风神龛", tx: 8, ty: 8 },
+  { id: "mire", name: "腐沼神龛", tx: 4, ty: 45 },
+  { id: "cave", name: "龙眠神龛", tx: 34, ty: 42 },
+];
+
+export const SPIRIT_TILE = { tx: 8, ty: 8 }; // 主城存档点神龛
 export const SPAWN_TILE = { tx: 10, ty: 11 };
 export const VINE_TILES = [
   { tx: 28, ty: 8 },
@@ -38,6 +58,18 @@ export const CRACK_TILE = { tx: 20, ty: 27 };
 export const ARENA = { x0: 18, y0: 2, x1: 23, y1: 7 };
 export const VILLAGE = { x0: 4, y0: 4, x1: 16, y1: 13 };
 export const BOSS_ROOM = { x0: 39, y0: 5, x1: 45, y1: 19 };
+export const MIRE = { x0: 2, y0: 39, x1: 21, y1: 54 };
+export const CAVE = { x0: 28, y0: 40, x1: 44, y1: 53 };
+export const MIRE_SOUTH = { x0: 3, y0: 47, x1: 20, y1: 54 };
+export const CAVE_SOUTH = { x0: 28, y0: 46, x1: 44, y1: 53 };
+export const MIRE_GATE = { x0: 2, x1: 21, ty: 46 };
+export const CAVE_GATE = { x0: 28, x1: 44, ty: 45 };
+export const TOTEM_TILE = { tx: 16, ty: 41 };
+export const SEALS = [
+  { id: "seal1", tx: 30, ty: 41 },
+  { id: "seal2", tx: 43, ty: 42 },
+  { id: "seal3", tx: 36, ty: 43 },
+];
 
 function txCenter(tx: number) {
   return tx * TILE + TILE / 2;
@@ -45,12 +77,31 @@ function txCenter(tx: number) {
 
 export const CHEST_POS = CHESTS.map((c) => ({ ...c, x: txCenter(c.tx), y: txCenter(c.ty) }));
 export const SHRINE_POS = { x: txCenter(SPIRIT_TILE.tx), y: txCenter(SPIRIT_TILE.ty) };
+export const SHRINE_POS_LIST = SHRINES.map((s) => ({ ...s, x: txCenter(s.tx), y: txCenter(s.ty) }));
+export const TOTEM_POS = { x: txCenter(TOTEM_TILE.tx), y: txCenter(TOTEM_TILE.ty) };
+export const SEAL_POS = SEALS.map((s) => ({ ...s, x: txCenter(s.tx), y: txCenter(s.ty) }));
 export const SPAWN_POS = { x: txCenter(SPAWN_TILE.tx), y: txCenter(SPAWN_TILE.ty) };
 
+export type Affix = "berserk" | "shield" | "summoner";
+export type EnemyType =
+  | "slime"
+  | "skeleton"
+  | "troll"
+  | "boss"
+  | "wolf"
+  | "archer"
+  | "miretoad"
+  | "wisp"
+  | "mireboss"
+  | "bat"
+  | "golem"
+  | "caveboss";
+
 export interface EnemySpawn {
-  type: "slime" | "skeleton" | "troll" | "boss";
+  type: EnemyType;
   tx: number;
   ty: number;
+  affix?: Affix;
 }
 
 export const ENEMY_SPAWNS: EnemySpawn[] = [
@@ -60,12 +111,38 @@ export const ENEMY_SPAWNS: EnemySpawn[] = [
   { type: "slime", tx: 7, ty: 31 },
   { type: "slime", tx: 15, ty: 31 },
   { type: "slime", tx: 21, ty: 24 },
-  { type: "troll", tx: 18, ty: 21 }, // 守着古树秘境的精英，远离村庄主路
+  { type: "wolf", tx: 5, ty: 30 },
+  { type: "wolf", tx: 13, ty: 23, affix: "summoner" },
+  { type: "wolf", tx: 18, ty: 29 },
+  { type: "troll", tx: 18, ty: 21, affix: "berserk" }, // 守着古树秘境的精英，远离村庄主路
   { type: "skeleton", tx: 32, ty: 8 },
   { type: "skeleton", tx: 35, ty: 12 },
   { type: "skeleton", tx: 34, ty: 17 },
   { type: "skeleton", tx: 36, ty: 6 },
+  { type: "archer", tx: 33, ty: 15 },
+  { type: "archer", tx: 36, ty: 10, affix: "shield" },
+  { type: "archer", tx: 35, ty: 18 },
   { type: "boss", tx: 42, ty: 12 },
+  // 腐沼
+  { type: "miretoad", tx: 7, ty: 43, affix: "shield" },
+  { type: "miretoad", tx: 12, ty: 44 },
+  { type: "miretoad", tx: 17, ty: 44, affix: "summoner" },
+  { type: "wisp", tx: 10, ty: 43 },
+  { type: "wisp", tx: 8, ty: 48 },
+  { type: "miretoad", tx: 16, ty: 50 },
+  { type: "wisp", tx: 18, ty: 51, affix: "berserk" },
+  { type: "mireboss", tx: 12, ty: 52 },
+  // 龙眠洞窟
+  { type: "bat", tx: 32, ty: 41 },
+  { type: "bat", tx: 39, ty: 43 },
+  { type: "bat", tx: 42, ty: 40 },
+  { type: "bat", tx: 29, ty: 42, affix: "berserk" },
+  { type: "golem", tx: 37, ty: 43 },
+  { type: "bat", tx: 32, ty: 48 },
+  { type: "golem", tx: 30, ty: 50, affix: "shield" },
+  { type: "bat", tx: 38, ty: 49 },
+  { type: "golem", tx: 42, ty: 48, affix: "summoner" },
+  { type: "caveboss", tx: 36, ty: 51 },
 ];
 
 function fill(g: number[][], x0: number, y0: number, x1: number, y1: number, v: number) {
@@ -91,6 +168,7 @@ export function buildMap(): number[][] {
   fill(g, 9, 1, 20, 1, T.Dirt); // 通往竞技场
   fill(g, 20, 1, 20, 2, T.Dirt);
   fill(g, 9, 14, 11, 18, T.Dirt); // 村庄南口进森林
+  fill(g, 9, 19, 11, 37, T.Dirt); // 南行林道通往腐沼
   fill(g, 16, 8, 23, 10, T.Dirt); // 村庄东口
   fill(g, 24, 8, 28, 10, T.Dirt); // 遗迹走廊
   fill(g, 24, 7, 28, 7, T.Wall);
@@ -122,6 +200,32 @@ export function buildMap(): number[][] {
   fill(g, 17, 28, 24, 34, T.Grass);
   fill(g, 19, 27, 21, 27, T.Grass); // 三格宽入口，避免单格窄门卡位
   fill(g, CRACK_TILE.tx, CRACK_TILE.ty, CRACK_TILE.tx, CRACK_TILE.ty, T.Crack);
+
+  // 南部新区域：腐沼（西南）与龙眠洞窟（东南）
+  fill(g, 0, 38, 47, 55, T.Tree);
+  // 腐沼
+  fill(g, MIRE.x0, MIRE.y0, MIRE.x1, MIRE.y1, T.Grass);
+  fill(g, 2, 39, 2, 54, T.Tree);
+  fill(g, 21, 39, 21, 54, T.Tree);
+  fill(g, 9, 36, 11, 40, T.Dirt);
+  fill(g, 4, 41, 6, 42, T.Water);
+  fill(g, 14, 39, 15, 40, T.Water);
+  fill(g, 5, 48, 7, 49, T.Water);
+  fill(g, 15, 48, 17, 49, T.Water);
+  fill(g, 13, 41, 14, 42, T.Tree);
+  fill(g, 18, 44, 19, 45, T.Tree);
+  fill(g, 3, 52, 3, 54, T.Tree);
+  fill(g, 19, 51, 20, 54, T.Tree);
+  fill(g, MIRE_GATE.x0, MIRE_GATE.ty, MIRE_GATE.x1, MIRE_GATE.ty, T.Thorn);
+  // 龙眠洞窟：从古树秘境东侧通道进入
+  fill(g, 25, 32, 33, 34, T.Stone);
+  fill(g, 31, 35, 33, 39, T.Stone);
+  fill(g, 27, 39, 45, 54, T.Wall);
+  fill(g, 28, 40, 44, 53, T.Stone);
+  fill(g, 31, 36, 33, 39, T.Stone);
+  fill(g, 34, 47, 34, 48, T.Wall);
+  fill(g, 39, 47, 39, 48, T.Wall);
+  fill(g, CAVE_GATE.x0, CAVE_GATE.ty, CAVE_GATE.x1, CAVE_GATE.ty, T.RuneGate);
 
   // 森林随机树木，避开路径、出生点与宝箱
   const clear: { tx: number; ty: number; r: number }[] = [
@@ -159,6 +263,8 @@ export function isBlockingTile(t: number, flags: WorldFlags): boolean {
   if (t === T.Water || t === T.Tree || t === T.Wall) return true;
   if (t === T.Vine) return !flags.vines;
   if (t === T.Crack) return !flags.boulder;
+  if (t === T.Thorn) return !flags.mireGate;
+  if (t === T.RuneGate) return !flags.caveGate;
   return false;
 }
 
@@ -185,3 +291,11 @@ export function inRect(px: number, py: number, r: { x0: number; y0: number; x1: 
 export const inVillage = (px: number, py: number) => inRect(px, py, VILLAGE);
 export const inArena = (px: number, py: number) => inRect(px, py, ARENA);
 export const inBossRoom = (px: number, py: number) => inRect(px, py, BOSS_ROOM);
+export const inMireSouth = (px: number, py: number) => inRect(px, py, MIRE_SOUTH);
+export const inCaveSouth = (px: number, py: number) => inRect(px, py, CAVE_SOUTH);
+export function inBossArea(type: string, px: number, py: number): boolean {
+  if (type === "boss") return inBossRoom(px, py);
+  if (type === "mireboss") return inMireSouth(px, py);
+  if (type === "caveboss") return inCaveSouth(px, py);
+  return false;
+}

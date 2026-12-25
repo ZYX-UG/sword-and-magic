@@ -47,6 +47,9 @@ button, input, select { font-family: inherit; }
 
 #topRight { position: absolute; top: 12px; right: 12px; display: flex; align-items: center; gap: 8px; font-size: 13px; color: #dce6f2; }
 #topRight span { background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 5px 10px; white-space: nowrap; }
+#minimap { position: absolute; top: 56px; right: 12px; background: rgba(10, 15, 22, 0.72); border: 1px solid var(--line); border-radius: 6px; padding: 5px; }
+#minimap canvas { display: block; width: 144px; height: 168px; image-rendering: pixelated; border-radius: 3px; }
+.mini-title { font-size: 11px; color: #a9b8c8; text-align: center; margin-top: 3px; letter-spacing: 1px; }
 #goldText { color: #ffe08c; }
 
 #bossBar { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); width: min(460px, 42vw); text-align: center; }
@@ -148,6 +151,20 @@ button, input, select { font-family: inherit; }
 .bag-list { display: flex; flex-direction: column; gap: 6px; max-height: 56vh; overflow-y: auto; padding-right: 4px; scrollbar-width: thin; scrollbar-color: #33465e transparent; }
 .bag-item { display: flex; gap: 8px; align-items: center; background: #131c28; border: 1px solid #223245; border-radius: 6px; padding: 6px 8px; }
 .bag-item.equipped { border-color: #6d5a2e; }
+.bag-item > .btn { flex: none; }
+.quality { font-size: 10px; padding: 1px 5px; border: 1px solid currentColor; border-radius: 3px; line-height: 1.3; white-space: nowrap; }
+.quality.q-1 { color: #9be36b; }
+.quality.q-2 { color: #7fd8ff; }
+.quality.q-3 { color: #d8a6ff; }
+.affix-line { font-size: 11px; color: #f0c877; line-height: 1.5; margin-top: 2px; }
+.enhance-row { display: flex; align-items: center; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
+
+.bounty-card { background: #101925; border: 1px solid #2a3d56; border-radius: 8px; padding: 14px 16px; max-width: 520px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.bounty-card h3 { margin: 0; }
+.bounty-card p { margin: 0; font-size: 13px; }
+.bounty-bar { width: 100%; height: 10px; background: #1a2636; border-radius: 5px; overflow: hidden; }
+.bounty-fill { height: 100%; background: linear-gradient(90deg, #e9b44c, #ffd166); }
+.bounty-reward { color: #ffe2a0; font-weight: 700; }
 
 .social-cols, .trade-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 .player-list { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #33465e transparent; }
@@ -188,6 +205,8 @@ button, input, select { font-family: inherit; }
   .inv-grid, .social-cols, .trade-cols { grid-template-columns: 1fr; }
   #chatBox { width: 46vw; }
   #questHint { max-width: 80vw; top: 70px; }
+  #minimap { top: 92px; }
+  #minimap canvas { width: 96px; height: 112px; }
 }
 @media (max-width: 760px) {
   #actionBar { display: none; }
