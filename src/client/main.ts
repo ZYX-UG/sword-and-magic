@@ -10,6 +10,7 @@ import type { WorldFlags } from "../shared/map";
 import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./textures";
 import { sfx } from "./audio";
+import { motionDiag } from "./motion-diagnostics";
 import { bindThumbs, touchLayout } from "./touch";
 
 const $ = (id: string) => document.getElementById(id) as HTMLElement;
@@ -390,6 +391,7 @@ function onMessage(msg: any) {
       applySync(msg);
       break;
     case "s":
+      if (motionDiag.enabled) motionDiag.snapshot();
       // On a slow first paint welcome/snapshot can land before the Phaser scene
       // exists. A parked village deliberately won't send an identical second one.
       bridge.snapshot = snapshot = msg;
@@ -1151,6 +1153,9 @@ function renderHelp() {
   const body = $("modalBody");
   body.innerHTML = `
   <div class="help">
+    <h3>行走诊断</h3>
+    <button class="btn" id="motionDiagToggle" aria-pressed="${motionDiag.enabled}">${motionDiag.enabled ? "关闭" : "开启"}本机诊断</button>
+    <p class="hint">仅在本机显示最近五秒的帧率、长帧及世界更新间隔，不上传数据。请在持续走路时观察；站着不动时服务器可能不发更新，间隔不是网络延迟。</p>
     <h3>操作</h3>
     <p class="hint">触屏：左手拖动摇杆移动并转向，右手点攻击、施法、翻滚或交互；也可轻点场地单独瞄准。菜单内可查看地图、目标并进入各功能。</p>
     <ul>
@@ -1194,4 +1199,5 @@ function renderHelp() {
       <li><b>竞技场积分</b>：决斗中击败对手，或在竞技场击败其他玩家，会按 Elo 规则（初始 1000 分）结算积分并计入「社交」面板的排行榜。</li>
     </ul>
   </div>`;
+  $("motionDiagToggle").onclick = () => { motionDiag.set(!motionDiag.enabled); renderHelp(); };
 }

@@ -256,3 +256,7 @@
   .modal-head { position: sticky; top: 0; z-index: 1; padding: 6px 0; background: #0e151f; }
   #modal .btn { min-height: 44px; }
 }
+
+#motionDiag:not([hidden]) { display: block; width: max-content; max-width: 180px; padding: 3px 5px; margin-top: 3px;
+  background: #0c1527dd; color: #d7e9fa; border-radius: 4px; font: 10px/1.35 system-ui; white-space: pre-line;
+  pointer-events: none; font-variant-numeric: tabular-nums; }

@@ -68,6 +68,8 @@ interface P extends PlayerData {
   aim: number;
   keys: { up: boolean; down: boolean; left: boolean; right: boolean };
   inputUntil: number;
+  moveQ?: number;
+  moveAt?: number;
   duelWith: string | null;
   tradeId: string | null;
   partyId: string | null;
@@ -379,7 +381,7 @@ export class World extends DurableObject {
       try { server.close(1011, "no player"); } catch { /* ignore */ }
       return new Response(null, { status: 101, webSocket: client });
     }
-    p.keys = neutral(); p.inputUntil = 0;
+    p.keys = neutral(); p.inputUntil = 0; p.moveQ = p.moveAt = undefined;
     const flags = this.flags;
     this.sendRaw(server, {
       t: "welcome", heartbeat: true, you: name, now: Date.now(), flags, opened: p.opened,
@@ -769,6 +771,7 @@ export class World extends DurableObject {
       players: [...this.players.values()].map((p) => {
         const w = this.equippedDef(p, "weapon");
         return {
+          q: p.moveQ, mt: p.moveAt,
           name: p.name, x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
           hp: Math.round(p.hp), maxHp: p.stats.maxHp, mp: Math.round(p.mp), maxMp: p.stats.maxMp,
           aim: Math.round(p.aim * 100) / 100, dead: p.dead, w: w?.id ?? null,
@@ -798,7 +801,7 @@ export class World extends DurableObject {
       // 决斗中进入安全区则中止
       if (p.duelWith && inVillage(p.x, p.y)) this.cancelDuel(p, "进入了安全区");
       // A suspended browser must not leave movement held indefinitely.
-      if (p.inputUntil && now >= p.inputUntil) { p.keys = neutral(); p.inputUntil = 0; }
+      if (p.inputUntil && now >= p.inputUntil) { p.keys = neutral(); p.inputUntil = 0; p.moveQ = p.moveAt = undefined; }
       // 移动
       if (now < p.dashUntil) {
         this.tryMovePlayer(p, p.dashX * 520 * dt, p.dashY * 520 * dt, 9);
@@ -1551,6 +1554,14 @@ export class World extends DurableObject {
   private handleMessage(p: P, msg: any, now: number) {
     switch (msg.t) {
       case "input": {
+        // Echo opaque state-edge IDs only. Time, speed and coordinates still
+        // come solely from this world; no separate ack messages or storage.
+        if (Number.isSafeInteger(msg.q) && msg.q > 0 && msg.q <= 0x7fffffff) {
+          if (msg.q !== p.moveQ) {
+            p.moveQ = msg.q;
+            p.moveAt = this.timer === null ? now : Math.max(now - 250, this.lastStep || now);
+          }
+        } else { p.moveQ = p.moveAt = undefined; }
         const k = msg.keys || {};
         p.keys = { up: !!k.up, down: !!k.down, left: !!k.left, right: !!k.right };
         p.inputUntil = mask(p.keys) ? now + MOVE_LEASE_MS : 0;
