@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>剑与魔法：边境</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23111'/%3E%3Cpath d='M3 13l8-8 2 2-8 8z' fill='%23ffd166'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/src/client/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="game"></div>
+
+      <div id="hud" class="hidden">
+        <div id="vitals">
+          <div class="bar hp"><div id="hpFill"></div><span id="hpText"></span></div>
+          <div class="bar mp"><div id="mpFill"></div><span id="mpText"></span></div>
+          <div class="gear-mini" id="gearMini"></div>
+        </div>
+        <div id="topRight">
+          <span id="goldText">金币 0</span>
+          <span id="onlineText">在线 0</span>
+          <button data-open="help" class="btn small">帮助</button>
+          <button id="logoutBtn" class="btn small">退出</button>
+        </div>
+        <div id="bossBar" class="hidden"><div class="boss-name">遗迹守卫 · 摩洛克</div><div class="bar boss"><div id="bossFill"></div><span id="bossText"></span></div></div>
+        <div id="questHint">目标：探索森林找到火球术，烧开遗迹藤蔓，击败深处的守卫。</div>
+        <div id="partyHud"></div>
+        <div id="dock">
+          <button data-open="inventory" class="btn">背包</button>
+          <button data-open="social" class="btn">社交</button>
+          <button data-open="trade" class="btn">交易</button>
+          <button data-open="market" class="btn">拍卖行</button>
+        </div>
+        <div id="chatBox">
+          <div id="chatLog"></div>
+          <input id="chatInput" maxlength="120" placeholder="回车聊天，/w 玩家名 内容 可私聊" autocomplete="off" />
+        </div>
+        <div id="actionBar">
+          <div class="action"><b>左键 / J</b><span>攻击</span></div>
+          <div class="action"><b>Q / 右键</b><span id="spellName">法术</span></div>
+          <div class="action"><b>空格</b><span>翻滚</span></div>
+          <div class="action"><b>E</b><span>交互</span></div>
+          <div class="action cd" id="dashCd"></div>
+          <div class="action cd" id="spellCd"></div>
+        </div>
+        <div id="toasts"></div>
+        <div id="deathBanner" class="hidden">你倒下了……正在返回存档点</div>
+        <div id="partyInvite" class="hidden"></div>
+        <div id="tradeInvite" class="hidden"></div>
+        <div id="duelInvite" class="hidden"></div>
+      </div>
+
+      <div id="auth">
+        <div class="auth-card">
+          <h1>剑与魔法<span>边境</span></h1>
+          <p class="tagline">像素 · 实时动作 · 装备构筑 · 同一片大世界</p>
+          <div class="tabs">
+            <button id="tabLogin" class="tab active">登录</button>
+            <button id="tabRegister" class="tab">注册</button>
+          </div>
+          <form id="authForm">
+            <label>用户名<input id="authUser" maxlength="16" autocomplete="username" placeholder="2-16 位，中文/字母/数字/下划线" /></label>
+            <label>密码<input id="authPass" type="password" maxlength="72" autocomplete="current-password" placeholder="至少 6 位" /></label>
+            <div id="authError"></div>
+            <button type="submit" class="btn primary" id="authSubmit">进入世界</button>
+          </form>
+          <p class="foot">忘记密码请联系管理员重置。v<span id="version"></span></p>
+        </div>
+      </div>
+
+      <div id="modal" class="hidden">
+        <div class="modal-card">
+          <div class="modal-head"><h2 id="modalTitle"></h2><button id="modalClose" class="btn small">关闭</button></div>
+          <div id="modalBody"></div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/client/main.ts"></script>
+  </body>
+</html>

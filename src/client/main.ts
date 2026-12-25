@@ -1,0 +1,874 @@
+import Phaser from "phaser";
+import { ITEMS, SLOT_NAMES, EQUIP_SLOTS, deriveStats, itemName } from "../shared/items";
+import type { DerivedStats, EquipSlot, ItemInstance } from "../shared/items";
+import { GameScene, bridge } from "./game";
+import { itemIcon } from "./textures";
+import { sfx } from "./audio";
+
+const $ = (id: string) => document.getElementById(id) as HTMLElement;
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// ---------- state ----------
+let username: string | null = null;
+let socket: WebSocket | null = null;
+let connected = false;
+let reconnectTimer: any = null;
+let authMode: "login" | "register" = "login";
+let currentModal: string | null = null;
+let snapshot: any = null;
+let inventory: ItemInstance[] = [];
+let equipped: Record<string, string | undefined> = {};
+let gold = 0;
+let hp = 0;
+let mp = 0;
+let stats: DerivedStats = deriveStats([], {});
+let opened: string[] = [];
+let bossKills = 0;
+let party: any = null;
+let trade: any = null;
+let market: any[] = [];
+let online: string[] = [];
+let wasDead = false;
+let spellReadyAt = 0;
+let dashReadyAt = 0;
+
+// ---------- helpers ----------
+function iconFor(itemId: string | null | undefined, size = 30): HTMLElement {
+  if (!itemId || !ITEMS[itemId]) {
+    const d = el("div", "icon empty", "·");
+    d.style.width = `${size}px`; d.style.height = `${size}px`;
+    return d;
+  }
+  const im = el("img", "icon");
+  im.src = itemIcon(itemId);
+  im.alt = itemName(itemId);
+  im.draggable = false;
+  im.style.width = `${size}px`; im.style.height = `${size}px`;
+  return im;
+}
+
+function localPlayer(): any | null {
+  if (!username || !snapshot?.players) return null;
+  return snapshot.players.find((p: any) => p.name === username) ?? null;
+}
+
+function isDead(): boolean {
+  return !!localPlayer()?.dead;
+}
+
+function toast(text: string, cls = "") {
+  const box = $("toasts");
+  while (box.children.length >= 5) box.removeChild(box.firstChild!);
+  const t = el("div", `toast ${cls}`.trim(), text);
+  box.appendChild(t);
+  window.setTimeout(() => { if (t.parentNode === box) box.removeChild(t); }, 3600);
+}
+
+function appendChat(m: any) {
+  const box = $("chatLog");
+  const line = el("div", "chat-line");
+  if (m.system) { line.classList.add("sys"); line.textContent = `※ ${m.text}`; }
+  else if (m.private) { line.classList.add("whisper"); line.textContent = `[私聊] ${m.from} → 你：${m.text}`; }
+  else if (m.channel === "party") { line.classList.add("party"); line.textContent = `[队伍] ${m.from}：${m.text}`; }
+  else line.textContent = `${m.from}：${m.text}`;
+  box.appendChild(line);
+  while (box.children.length > 80) box.removeChild(box.firstChild!);
+  box.scrollTop = box.scrollHeight;
+}
+
+function refreshEnabled() {
+  const typing = document.activeElement === $("chatInput");
+  bridge.enabled = !!username && connected && !isDead() && !currentModal && !typing;
+}
+
+function send(msg: any) {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify(msg));
+    return true;
+  }
+  return false;
+}
+
+// ---------- boot ----------
+function boot() {
+  bridge.send = (msg: any) => { send(msg); };
+  window.addEventListener("pointermove", (e) => { bridge.pointer.x = e.clientX; bridge.pointer.y = e.clientY; }, { passive: true });
+  window.addEventListener("pointerdown", () => sfx.unlock(), { once: true });
+  window.addEventListener("keydown", () => sfx.unlock(), { once: true });
+
+  fetch("/api/health").then((r) => r.json() as Promise<any>).then((j: any) => { $("version").textContent = j.version || "?"; }).catch(() => { $("version").textContent = "?"; });
+
+  new Phaser.Game({
+    type: Phaser.AUTO,
+    parent: "game",
+    width: window.innerWidth,
+    height: window.innerHeight,
+    backgroundColor: "#0c1118",
+    pixelArt: true,
+    roundPixels: true,
+    scale: { mode: Phaser.Scale.RESIZE, autoCenter: Phaser.Scale.CENTER_BOTH },
+    scene: [GameScene],
+  });
+
+  bindUI();
+  window.setInterval(updateCooldowns, 60);
+  window.setInterval(updateChatClock, 60 * 1000);
+
+  fetch("/api/me").then(async (r) => {
+    if (!r.ok) return;
+    const j: any = await r.json();
+    if (j.ok && j.username) enterWorld(j.username);
+  }).catch(() => {});
+}
+
+function bindUI() {
+  $("tabLogin").addEventListener("click", () => switchAuth("login"));
+  $("tabRegister").addEventListener("click", () => switchAuth("register"));
+  $("authForm").addEventListener("submit", submitAuth);
+  document.querySelectorAll<HTMLElement>("[data-open]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.open!;
+      if (kind === "logout") { logout(); return; }
+      if (currentModal === kind) closeModal(); else openModal(kind);
+    });
+  });
+  $("logoutBtn")?.addEventListener("click", logout);
+  $("modalClose").addEventListener("click", closeModal);
+  $("modal").addEventListener("pointerdown", (e) => { if (e.target === $("modal")) closeModal(); });
+  document.addEventListener("pointerdown", (e) => {
+    const b = (e.target as HTMLElement).closest?.(".btn");
+    if (b && !(b as HTMLButtonElement).disabled) sfx.play("click");
+  });
+
+  const chatInput = $("chatInput") as HTMLInputElement;
+  chatInput.addEventListener("focus", refreshEnabled);
+  chatInput.addEventListener("blur", refreshEnabled);
+  chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const text = chatInput.value.trim();
+      if (text) send({ t: "chat", text });
+      chatInput.value = "";
+      chatInput.blur();
+    } else if (e.key === "Escape") {
+      chatInput.blur();
+    }
+    e.stopPropagation();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if ($("auth").classList.contains("hidden") === false) return;
+    const active = document.activeElement as HTMLElement | null;
+    const typing = !!active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT");
+    if (e.key === "Escape") {
+      if (typing) { active!.blur(); return; }
+      if (currentModal) { closeModal(); e.preventDefault(); }
+      return;
+    }
+    if (e.key === "Enter" && !typing && !currentModal && !isDead()) {
+      e.preventDefault();
+      chatInput.focus();
+    }
+  });
+}
+
+// ---------- auth ----------
+function switchAuth(mode: "login" | "register") {
+  authMode = mode;
+  $("tabLogin").classList.toggle("active", mode === "login");
+  $("tabRegister").classList.toggle("active", mode === "register");
+  $("authSubmit").textContent = mode === "login" ? "进入世界" : "创建账号";
+  $("authPass").setAttribute("autocomplete", mode === "login" ? "current-password" : "new-password");
+  $("authError").textContent = "";
+}
+
+async function submitAuth(ev: Event) {
+  ev.preventDefault();
+  const err = $("authError");
+  err.textContent = "";
+  const u = ($("authUser") as HTMLInputElement).value.trim();
+  const p = ($("authPass") as HTMLInputElement).value;
+  if (!/^[A-Za-z0-9_\u4e00-\u9fff]{2,16}$/.test(u)) { err.textContent = "用户名需为 2-16 位中文、字母、数字或下划线"; return; }
+  if (p.length < 6) { err.textContent = "密码至少 6 位"; return; }
+  const btn = $("authSubmit") as HTMLButtonElement;
+  btn.disabled = true;
+  try {
+    const r = await fetch(`/api/${authMode}`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: u, password: p }),
+    });
+    const j: any = await r.json().catch(() => ({}));
+    if (!r.ok) { err.textContent = j.error || "请求失败"; return; }
+    ($("authPass") as HTMLInputElement).value = "";
+    sfx.unlock();
+    enterWorld(j.username || u);
+  } catch {
+    err.textContent = "网络错误，请稍后再试";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function logout() {
+  try { await fetch("/api/logout", { method: "POST" }); } catch { /* ignore */ }
+  location.reload();
+}
+
+function showAuth() {
+  username = null;
+  connected = false;
+  closeModal();
+  clearInvites();
+  party = null; trade = null; snapshot = null; wasDead = false;
+  $("hud").classList.add("hidden");
+  $("auth").classList.remove("hidden");
+  $("chatLog").innerHTML = "";
+  $("toasts").innerHTML = "";
+  $("partyHud").innerHTML = "";
+  refreshEnabled();
+}
+
+function enterWorld(name: string) {
+  username = name;
+  bridge.localName = name;
+  bridge.scene?.setLocalName(name);
+  $("auth").classList.add("hidden");
+  $("hud").classList.remove("hidden");
+  // 登录表单隐藏后仍可能持有焦点，浏览器会把键盘事件送给输入框而不是游戏
+  const active = document.activeElement as HTMLElement | null;
+  if (active && active !== document.body) active.blur();
+  appendChat({ system: true, text: `欢迎，${name}。按回车聊天，/w 玩家名 内容 私聊，/p 内容 队伍频道。` });
+  connect();
+}
+
+// ---------- network ----------
+function connect() {
+  if (!username) return;
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const sock = new WebSocket(`${proto}//${location.host}/ws`);
+  socket = sock;
+  sock.onopen = () => {
+    if (socket !== sock) return;
+    connected = true;
+    refreshEnabled();
+  };
+  sock.onerror = () => { /* onclose 处理重连 */ };
+  sock.onclose = () => {
+    if (socket !== sock) return;
+    connected = false;
+    refreshEnabled();
+    if (!username) return;
+    toast("与服务器断开连接，正在重连…", "warn");
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(async () => {
+      if (!username) return;
+      try {
+        const r = await fetch("/api/me");
+        if (r.ok) connect(); else showAuth();
+      } catch { connect(); }
+    }, 2500);
+  };
+  sock.onmessage = (ev) => {
+    if (socket !== sock) return;
+    let msg: any;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    onMessage(msg);
+  };
+}
+
+function onMessage(msg: any) {
+  switch (msg.t) {
+    case "welcome":
+      username = msg.you || msg.name;
+      bridge.localName = username;
+      bridge.scene?.setLocalName(username);
+      connected = true;
+      refreshEnabled();
+      break;
+    case "sync":
+      applySync(msg);
+      break;
+    case "s":
+      snapshot = msg;
+      if (msg.flags) bridge.scene?.applyFlags(msg.flags);
+      bridge.scene?.applySnapshot(msg);
+      updateDeathState();
+      updateHud();
+      break;
+    case "marketList":
+      market = Array.isArray(msg.listings) ? msg.listings : [];
+      if (currentModal === "market") renderMarket();
+      break;
+    case "online":
+      online = Array.isArray(msg.players) ? msg.players : [];
+      updateHud();
+      if (currentModal === "social") renderSocial();
+      else if (currentModal === "trade" && !trade) renderTrade();
+      break;
+    case "chat":
+      appendChat(msg);
+      break;
+    case "toast":
+      toast(String(msg.msg ?? ""));
+      break;
+    case "party":
+      party = msg.party || null;
+      renderParty();
+      if (currentModal === "social") renderSocial();
+      break;
+    case "partyInvite":
+      showInvite("partyInvite", `${msg.from} 邀请你组队`, () => send({ t: "party", action: "accept" }), () => send({ t: "party", action: "decline" }));
+      break;
+    case "tradeRequest":
+      showInvite("tradeInvite", `${msg.from} 想与你交易`, () => send({ t: "trade", action: "accept" }), () => send({ t: "trade", action: "decline" }));
+      break;
+    case "duelInvite":
+      showInvite("duelInvite", `${msg.from} 向你发起决斗`, () => send({ t: "duel", action: "accept" }), () => send({ t: "duel", action: "decline" }));
+      break;
+    case "trade":
+      trade = msg.trade || null;
+      if (currentModal === "trade") renderTrade();
+      if (!trade && msg.reason) {
+        // 交易结束原因由服务器 toast 另行提示，这里只刷新界面
+      }
+      break;
+    case "flags":
+      if (msg.flags) {
+        if (bridge.scene) bridge.scene.applyFlags(msg.flags);
+        else bridge.flags = { vines: !!msg.flags.vines, boulder: !!msg.flags.boulder };
+        updateHud();
+      }
+      break;
+    case "fx": {
+      bridge.scene?.playFx(msg);
+      if (msg.user === username) {
+        if (msg.kind === "dash") dashReadyAt = Date.now() + 1000;
+        if (msg.kind === "cast" || msg.kind === "heal" || msg.kind === "blink") {
+          const inst = inventory.find((i) => i.uid === equipped.spell);
+          const sp = inst ? ITEMS[inst.itemId]?.spell : null;
+          if (sp) spellReadyAt = Date.now() + sp.cd * 1000;
+        }
+      }
+      break;
+    }
+    case "respawn":
+      bridge.scene?.respawn(msg.x, msg.y);
+      break;
+    default:
+      break;
+  }
+}
+
+function applySync(msg: any) {
+  inventory = Array.isArray(msg.inventory) ? msg.inventory : [];
+  equipped = msg.equipped && typeof msg.equipped === "object" ? msg.equipped : {};
+  gold = Number(msg.gold) || 0;
+  stats = msg.stats || deriveStats(inventory, equipped);
+  if (typeof msg.hp === "number") hp = msg.hp;
+  if (typeof msg.mp === "number") mp = msg.mp;
+  opened = Array.isArray(msg.opened) ? msg.opened : [];
+  bossKills = Number(msg.bossKills) || 0;
+  if ("party" in msg) { party = msg.party || null; renderParty(); }
+  bridge.opened = [...opened];
+  bridge.scene?.setOpened(opened);
+  renderGearMini();
+  updateHud();
+  if (currentModal === "inventory") renderInventory();
+  else if (currentModal === "trade") renderTrade();
+  else if (currentModal === "market") renderMarket();
+  else if (currentModal === "social") renderSocial();
+}
+
+// ---------- HUD ----------
+function updateDeathState() {
+  const deadNow = isDead();
+  if (deadNow === wasDead) return;
+  wasDead = deadNow;
+  $("deathBanner").classList.toggle("hidden", !deadNow);
+  if (deadNow) {
+    if (currentModal) closeModal();
+    clearInvites();
+  }
+  refreshEnabled();
+}
+
+function updateHud() {
+  const me = localPlayer();
+  if (me) { hp = me.hp; mp = me.mp; }
+  const maxHp = Math.max(1, stats?.maxHp || me?.maxHp || 80);
+  const maxMp = Math.max(1, stats?.maxMp || me?.maxMp || 100);
+  const hpPct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
+  const mpPct = Math.max(0, Math.min(100, (mp / maxMp) * 100));
+  $("hpFill").style.width = `${hpPct}%`;
+  $("mpFill").style.width = `${mpPct}%`;
+  $("hpText").textContent = `${Math.max(0, Math.ceil(hp))} / ${maxHp}`;
+  $("mpText").textContent = `${Math.max(0, Math.ceil(mp))} / ${maxMp}`;
+  $("goldText").textContent = `金币 ${gold}`;
+  $("onlineText").textContent = `在线 ${online.length}`;
+
+  const spInst = inventory.find((i) => i.uid === equipped.spell);
+  $("spellName").textContent = spInst ? itemName(spInst.itemId) : "未装备法术";
+
+  const boss = (snapshot?.enemies || []).find((e: any) => e.type === "boss");
+  const bossBar = $("bossBar");
+  if (boss && !boss.dead) {
+    bossBar.classList.remove("hidden");
+    const pct = Math.max(0, Math.min(100, (boss.hp / Math.max(1, boss.maxHp)) * 100));
+    $("bossFill").style.width = `${pct}%`;
+    $("bossText").textContent = `${Math.ceil(boss.hp)} / ${boss.maxHp}`;
+  } else {
+    bossBar.classList.add("hidden");
+  }
+
+  let hint: string;
+  if (!opened.includes("forest1")) hint = "目标：往南进入迷雾森林，找到宝箱按 E 打开，拿到火球术。";
+  else if (!bridge.flags.vines) hint = "目标：到东边遗迹入口，用法术烧开藤蔓（Q / 右键）。";
+  else if (bossKills < 1) hint = "目标：穿过遗迹，在深处击败“遗迹守卫·摩洛克”。";
+  else hint = "主线完成！可挑战竞技场、拍卖行，或刷装备尝试不同构筑。";
+  if ($("questHint").textContent !== hint) $("questHint").textContent = hint;
+}
+
+function renderGearMini() {
+  const box = $("gearMini");
+  box.innerHTML = "";
+  for (const slot of EQUIP_SLOTS) {
+    const inst = inventory.find((i) => i.uid === equipped[slot]);
+    const d = el("div", `gm${inst ? "" : " empty"}`);
+    d.title = `${SLOT_NAMES[slot]}：${inst ? itemName(inst.itemId) : "空"}`;
+    d.appendChild(iconFor(inst?.itemId, 26));
+    box.appendChild(d);
+  }
+}
+
+function updateCooldowns() {
+  const now = Date.now();
+  const d = Math.max(0, dashReadyAt - now);
+  const s = Math.max(0, spellReadyAt - now);
+  $("dashCd").textContent = d > 0 ? `翻滚 ${(d / 1000).toFixed(1)}s` : "翻滚就绪";
+  $("spellCd").textContent = s > 0 ? `法术 ${(s / 1000).toFixed(1)}s` : "法术就绪";
+  $("dashCd").classList.toggle("cooling", d > 0);
+  $("spellCd").classList.toggle("cooling", s > 0);
+}
+
+function updateChatClock() {
+  if (currentModal === "market") renderMarket();
+}
+
+function renderParty() {
+  const box = $("partyHud");
+  box.innerHTML = "";
+  if (!party || !Array.isArray(party.members)) return;
+  const wrap = el("div", "party-panel");
+  wrap.appendChild(el("div", "party-title", `队伍 ${party.members.length}/4`));
+  for (const m of party.members) {
+    const row = el("div", "party-member");
+    const label = `${m.name}${m.name === username ? "（我）" : ""}${m.name === party.leader ? " ★" : ""}`;
+    row.appendChild(el("span", "pname", label));
+    const bar = el("div", "bar mini");
+    const fill = el("div", "fill");
+    fill.style.width = `${Math.max(0, Math.min(100, m.maxHp ? (m.hp / m.maxHp) * 100 : 0))}%`;
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    if (m.dead) row.appendChild(el("span", "muted", "倒下"));
+    wrap.appendChild(row);
+  }
+  box.appendChild(wrap);
+}
+
+// ---------- invites ----------
+function showInvite(boxId: string, text: string, accept: () => void, decline: () => void) {
+  const box = $(boxId);
+  box.innerHTML = "";
+  box.classList.remove("hidden");
+  const span = el("span", "invite-text", text);
+  const yes = el("button", "btn small primary", "接受");
+  yes.onclick = () => { box.classList.add("hidden"); box.innerHTML = ""; accept(); };
+  const no = el("button", "btn small", "拒绝");
+  no.onclick = () => { box.classList.add("hidden"); box.innerHTML = ""; decline(); };
+  box.append(span, yes, no);
+}
+
+function clearInvites() {
+  for (const id of ["partyInvite", "tradeInvite", "duelInvite"]) {
+    const b = $(id);
+    b.classList.add("hidden");
+    b.innerHTML = "";
+  }
+}
+
+// ---------- modal ----------
+function openModal(kind: string) {
+  if (kind === "trade" && isDead()) return;
+  currentModal = kind;
+  const modal = $("modal");
+  modal.classList.remove("hidden");
+  const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", help: "操作说明" };
+  $("modalTitle").textContent = titles[kind] || "";
+  refreshEnabled();
+  if (kind === "inventory") renderInventory();
+  else if (kind === "social") { renderSocial(); send({ t: "social", action: "list" }); }
+  else if (kind === "trade") renderTrade();
+  else if (kind === "market") { renderMarket(); send({ t: "market", action: "list" }); }
+  else if (kind === "help") renderHelp();
+}
+
+function closeModal() {
+  currentModal = null;
+  $("modal").classList.add("hidden");
+  $("modalBody").innerHTML = "";
+  refreshEnabled();
+}
+
+function renderInventory() {
+  if (currentModal !== "inventory") return;
+  const body = $("modalBody");
+  body.innerHTML = "";
+  const st = stats || deriveStats(inventory, equipped);
+  const wrap = el("div", "inv-grid");
+
+  // 左列：装备槽 + 属性
+  const left = el("section", "inv-col");
+  left.appendChild(el("h3", "", "已装备"));
+  const slots = el("div", "equip-slots");
+  for (const slot of EQUIP_SLOTS) {
+    const inst = inventory.find((i) => i.uid === equipped[slot]);
+    const def = inst ? ITEMS[inst.itemId] : null;
+    const row = el("div", "equip-slot");
+    row.appendChild(iconFor(def?.id, 36));
+    const info = el("div", "item-info");
+    info.appendChild(el("div", "item-name", `${SLOT_NAMES[slot]}：${def ? def.name : "空"}`));
+    info.appendChild(el("div", "item-desc", def ? def.desc : slot === "spell" ? "未装备法术。宝箱里可以找到火球术、治愈之光与闪现。" : "未装备"));
+    row.appendChild(info);
+    if (slot === "spell" && def) {
+      const off = el("button", "btn small", "卸下");
+      off.onclick = () => send({ t: "equip", uid: null, slot });
+      row.appendChild(off);
+    }
+    slots.appendChild(row);
+  }
+  left.appendChild(slots);
+  left.appendChild(el("h3", "", "当前属性"));
+  const stBox = el("div", "stats");
+  const statRows: [string, string][] = [
+    ["武器伤害", `${st.dmg}${st.projectile ? "（奥术飞弹）" : ""}`],
+    ["攻击间隔", `${st.cd.toFixed(2)} 秒`],
+    ["暴击率", `${Math.round((st.crit || 0) * 100)}%`],
+    ["攻击距离", st.projectile ? "远程" : `${Math.round(st.range || 0)} 码`],
+    ["生命上限", `${st.maxHp}`],
+    ["法力上限", `${st.maxMp}`],
+    ["减伤", `${Math.round((st.dr || 0) * 100)}%`],
+    ["闪避", `${Math.round((st.dodge || 0) * 100)}%`],
+    ["吸血", `${Math.round((st.lifesteal || 0) * 100)}%`],
+    ["移动速度", `${Math.round(st.speed || 0)}`],
+    ["法力回复", `${st.manaRegen}/秒`],
+    ["法术强度", `×${(st.spellPower || 1).toFixed(2)}`],
+  ];
+  for (const [k, v] of statRows) {
+    const r = el("div", "stat-row");
+    r.append(el("span", "muted", k), el("span", "stat-val", v));
+    stBox.appendChild(r);
+  }
+  left.appendChild(stBox);
+  wrap.appendChild(left);
+
+  // 右列：背包
+  const right = el("section", "inv-col");
+  right.appendChild(el("h3", "", `背包（${inventory.length} 件）`));
+  const bag = el("div", "bag-list");
+  if (!inventory.length) bag.appendChild(el("p", "muted", "背包空空如也。"));
+  for (const inst of inventory) {
+    const def = ITEMS[inst.itemId];
+    if (!def) continue;
+    const isEquipped = equipped[def.slot] === inst.uid;
+    const row = el("div", `bag-item${isEquipped ? " equipped" : ""}`);
+    row.appendChild(iconFor(def.id, 34));
+    const info = el("div", "item-info");
+    const nm = el("div", "item-name");
+    nm.append(el("span", "", def.name), el("span", `slot-tag slot-${def.slot}`, SLOT_NAMES[def.slot]));
+    info.appendChild(nm);
+    info.appendChild(el("div", "item-desc", def.desc));
+    row.appendChild(info);
+    const btn = el("button", "btn small", isEquipped ? "已装备" : "装备") as HTMLButtonElement;
+    btn.disabled = isEquipped;
+    if (!isEquipped) btn.onclick = () => send({ t: "equip", uid: inst.uid, slot: def.slot });
+    row.appendChild(btn);
+    bag.appendChild(row);
+  }
+  right.appendChild(bag);
+  wrap.appendChild(right);
+  body.appendChild(wrap);
+}
+
+function renderSocial() {
+  if (currentModal !== "social") return;
+  const body = $("modalBody");
+  body.innerHTML = "";
+  const others = online.filter((n) => n !== username);
+  body.appendChild(el("p", "hint", "同一片大世界。组队最多 4 人；交易需要靠近对方；决斗在村外或竞技场进行，死亡不会掉落装备。"));
+  const cols = el("div", "social-cols");
+
+  const onlineCol = el("section", "inv-col");
+  onlineCol.appendChild(el("h3", "", `在线玩家（${online.length}）`));
+  const list = el("div", "player-list");
+  if (!others.length) list.appendChild(el("p", "muted", "暂无其他在线玩家，稍后再看看。"));
+  for (const name of others) {
+    const row = el("div", "player-row");
+    row.appendChild(el("span", "pname", name));
+    const btns = el("div", "row-btns");
+    const mk = (label: string, fn: () => void) => { const b = el("button", "btn small", label); b.onclick = fn; btns.appendChild(b); };
+    mk("组队", () => {
+      if (party && party.leader !== username) { toast("只有队长可以邀请", "warn"); return; }
+      send({ t: "party", action: "invite", target: name });
+    });
+    mk("交易", () => send({ t: "trade", action: "request", target: name }));
+    mk("决斗", () => send({ t: "duel", action: "request", target: name }));
+    mk("私聊", () => { closeModal(); const input = $("chatInput") as HTMLInputElement; input.value = `/w ${name} `; input.focus(); });
+    row.appendChild(btns);
+    list.appendChild(row);
+  }
+  onlineCol.appendChild(list);
+  cols.appendChild(onlineCol);
+
+  const partyCol = el("section", "inv-col");
+  partyCol.appendChild(el("h3", "", "我的队伍"));
+  if (party && Array.isArray(party.members)) {
+    partyCol.appendChild(el("p", "muted", `队长：${party.leader} · 成员 ${party.members.length}/4`));
+    const plist = el("div", "player-list");
+    for (const m of party.members) {
+      const row = el("div", "player-row");
+      row.appendChild(el("span", "pname", m.name));
+      row.appendChild(el("span", "muted", m.dead ? "倒下" : `${m.hp}/${m.maxHp}`));
+      plist.appendChild(row);
+    }
+    partyCol.appendChild(plist);
+    const leave = el("button", "btn small", "离开队伍");
+    leave.onclick = () => send({ t: "party", action: "leave" });
+    partyCol.appendChild(leave);
+  } else {
+    partyCol.appendChild(el("p", "muted", "你还没有队伍。点击在线玩家旁的“组队”发出邀请。"));
+  }
+  cols.appendChild(partyCol);
+  body.appendChild(cols);
+}
+
+function renderTrade() {
+  if (currentModal !== "trade") return;
+  const body = $("modalBody");
+  body.innerHTML = "";
+  if (!trade) {
+    body.appendChild(el("p", "hint", "面对面交易：需要靠近对方（同一屏幕），双方各放入物品和金币，双方都确认后才会成交。"));
+    const list = el("div", "player-list");
+    const others = online.filter((n) => n !== username);
+    if (!others.length) list.appendChild(el("p", "muted", "暂无其他在线玩家。"));
+    for (const name of others) {
+      const row = el("div", "player-row");
+      row.appendChild(el("span", "pname", name));
+      const btn = el("button", "btn small", "请求交易");
+      btn.onclick = () => send({ t: "trade", action: "request", target: name });
+      row.appendChild(btn);
+      list.appendChild(row);
+    }
+    body.appendChild(list);
+    body.appendChild(el("p", "muted", "收到请求后在上方横幅点击“接受”即可开始。"));
+    return;
+  }
+  const t = trade;
+  const top = el("div", "trade-top");
+  top.appendChild(el("span", "hint", `交易对象：${t.other}`));
+  const cancel = el("button", "btn small danger", "取消交易");
+  cancel.onclick = () => send({ t: "trade", action: "cancel" });
+  top.appendChild(cancel);
+  body.appendChild(top);
+
+  const cols = el("div", "trade-cols");
+  const mine = el("section", "trade-col");
+  mine.appendChild(el("h3", "", "我要给出"));
+  const myGoldInput = el("input", "input");
+  myGoldInput.type = "number"; myGoldInput.min = "0"; myGoldInput.max = String(gold);
+  myGoldInput.value = String(t.myGold ?? 0); myGoldInput.placeholder = "金币";
+
+  const myList = el("div", "trade-items");
+  if (!t.myItems.length) myList.appendChild(el("p", "muted", "（暂未放入物品）"));
+  for (const uid of t.myItems) {
+    const inst = inventory.find((i) => i.uid === uid);
+    if (!inst) continue;
+    const row = el("div", "trade-item");
+    row.append(iconFor(inst.itemId, 26), el("span", "", itemName(inst.itemId)));
+    const rm = el("button", "btn small", "移除");
+    rm.onclick = () => {
+      const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
+      send({ t: "trade", action: "offer", items: t.myItems.filter((x: string) => x !== uid), gold: g });
+    };
+    row.appendChild(rm);
+    myList.appendChild(row);
+  }
+  mine.appendChild(myList);
+
+  const goldRow = el("div", "row trade-gold");
+  goldRow.appendChild(el("span", "muted", `金币（持有 ${gold}）`));
+  goldRow.appendChild(myGoldInput);
+  const up = el("button", "btn small", "更新报价");
+  up.onclick = () => {
+    const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
+    if (g > gold) { toast("金币不足", "warn"); return; }
+    send({ t: "trade", action: "offer", items: t.myItems, gold: g });
+  };
+  goldRow.appendChild(up);
+  mine.appendChild(goldRow);
+
+  mine.appendChild(el("h3", "", "背包（未装备物品可加入）"));
+  const bag = el("div", "trade-items");
+  const candidates = inventory.filter((i) => !Object.values(equipped).includes(i.uid) && !t.myItems.includes(i.uid));
+  if (!candidates.length) bag.appendChild(el("p", "muted", "没有可加入的物品。"));
+  for (const inst of candidates) {
+    const row = el("div", "trade-item");
+    row.append(iconFor(inst.itemId, 26), el("span", "", itemName(inst.itemId)));
+    const add = el("button", "btn small", "加入");
+    add.onclick = () => {
+      const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
+      if (g > gold) { toast("金币不足", "warn"); return; }
+      send({ t: "trade", action: "offer", items: [...t.myItems, inst.uid], gold: g });
+    };
+    row.appendChild(add);
+    bag.appendChild(row);
+  }
+  mine.appendChild(bag);
+  cols.appendChild(mine);
+
+  const theirs = el("section", "trade-col");
+  theirs.appendChild(el("h3", "", `${t.other} 给出`));
+  const theirList = el("div", "trade-items");
+  const goods: any[] = Array.isArray(t.theirGoods) ? t.theirGoods : [];
+  if (!goods.length && !t.theirGold) theirList.appendChild(el("p", "muted", "（对方暂未放入物品）"));
+  for (const g of goods) {
+    const row = el("div", "trade-item");
+    row.append(iconFor(g.itemId, 26), el("span", "", g.name || "未知物品"));
+    theirList.appendChild(row);
+  }
+  theirs.appendChild(theirList);
+  theirs.appendChild(el("p", "trade-gold-view", `金币：${t.theirGold ?? 0}`));
+  theirs.appendChild(el("p", `confirm-tag${t.theirConfirm ? " ok" : ""}`, t.theirConfirm ? "对方已确认 ✓" : "对方尚未确认"));
+  theirs.appendChild(el("p", `confirm-tag${t.myConfirm ? " ok" : ""}`, t.myConfirm ? "我已确认 ✓" : "我尚未确认"));
+  if (t.myConfirm) {
+    const wait = el("button", "btn small", "等待对方确认…") as HTMLButtonElement;
+    wait.disabled = true;
+    theirs.appendChild(wait);
+  } else {
+    const ok = el("button", "btn primary", "锁定并确认交易");
+    ok.onclick = () => send({ t: "trade", action: "confirm" });
+    theirs.appendChild(ok);
+  }
+  theirs.appendChild(el("p", "muted", "修改报价会取消双方确认。对方确认前请核对物品与金币。"));
+  cols.appendChild(theirs);
+  body.appendChild(cols);
+}
+
+function renderMarket() {
+  if (currentModal !== "market") return;
+  const body = $("modalBody");
+  body.innerHTML = "";
+  body.appendChild(el("p", "hint", `全服拍卖行 · 我的金币：${gold} · 上架 48 小时，成交扣 5% 手续费，未售出自动退回背包。`));
+
+  const sell = el("div", "sell-row");
+  const sel = el("select", "input");
+  const sellable = inventory.filter((i) => !Object.values(equipped).includes(i.uid));
+  if (!sellable.length) {
+    const o = el("option", "", "（没有可出售的未装备物品）");
+    o.value = "";
+    sel.appendChild(o);
+  } else {
+    for (const inst of sellable) {
+      const o = el("option", "", `${itemName(inst.itemId)}（${SLOT_NAMES[ITEMS[inst.itemId]?.slot || "weapon"]}）`);
+      o.value = inst.uid;
+      sel.appendChild(o);
+    }
+  }
+  const price = el("input", "input");
+  price.type = "number"; price.min = "1"; price.max = "999999"; price.placeholder = "价格（金币）";
+  const sellBtn = el("button", "btn small primary", "上架出售");
+  sellBtn.onclick = () => {
+    const uid = sel.value;
+    if (!uid) { toast("没有可上架的物品", "warn"); return; }
+    const p = Math.floor(Number(price.value));
+    if (!Number.isFinite(p) || p < 1 || p > 999999) { toast("价格需在 1 到 999999 金币之间", "warn"); return; }
+    send({ t: "market", action: "sell", uid, price: p });
+  };
+  sell.append(sel, price, sellBtn);
+  body.appendChild(sell);
+
+  body.appendChild(el("h3", "", `在售物品（${market.length}）`));
+  const list = el("div", "market-list");
+  if (!market.length) list.appendChild(el("p", "muted", "拍卖行暂时没有在售物品。"));
+  for (const l of market) {
+    if (!l || typeof l !== "object") continue;
+    const def = ITEMS[l.itemId];
+    const row = el("div", "market-row");
+    row.appendChild(iconFor(def ? l.itemId : null, 32));
+    const info = el("div", "item-info");
+    info.appendChild(el("div", "item-name", def ? def.name : "未知道具"));
+    info.appendChild(el("div", "item-desc", `卖家：${l.seller}`));
+    row.appendChild(info);
+    const rightBox = el("div", "market-right");
+    rightBox.appendChild(el("div", "price-tag", `${l.price} 金币`));
+    const left = Math.max(0, Number(l.expiresAt) - Date.now());
+    const hrs = Math.floor(left / 3600000), mins = Math.floor((left % 3600000) / 60000);
+    rightBox.appendChild(el("div", "muted small-text", `剩余 ${hrs} 小时 ${mins} 分`));
+    const btn = el("button", "btn small", l.seller === username ? "下架" : "购买");
+    if (l.seller !== username && gold < Number(l.price)) btn.disabled = true;
+    btn.onclick = () => {
+      if (l.seller === username) send({ t: "market", action: "cancel", id: l.id });
+      else send({ t: "market", action: "buy", id: l.id });
+    };
+    rightBox.appendChild(btn);
+    row.appendChild(rightBox);
+    list.appendChild(row);
+  }
+  body.appendChild(list);
+}
+
+function renderHelp() {
+  const body = $("modalBody");
+  body.innerHTML = `
+  <div class="help">
+    <h3>操作</h3>
+    <ul>
+      <li><b>WASD</b> 移动；<b>鼠标位置</b> 决定朝向，脚下小亮点的方向就是瞄准方向。</li>
+      <li><b>鼠标左键 / J</b> 普通攻击（消耗武器攻击间隔，可暴击）。</li>
+      <li><b>Q / 鼠标右键</b> 施放已装备的法术（消耗法力，有冷却）。</li>
+      <li><b>空格</b> 翻滚冲刺，短暂无敌，冷却 1 秒。</li>
+      <li><b>E</b> 交互：打开宝箱、在神龛休息。靠近时会有提示。</li>
+      <li><b>回车</b> 聊天；<code>/w 玩家名 内容</code> 私聊；<code>/p 内容</code> 队伍频道。</li>
+    </ul>
+    <h3>世界规则</h3>
+    <ul>
+      <li>所有玩家在同一片大世界。晨风村是安全区（不会受伤）。</li>
+      <li>神龛按 E 可回满生命/法力并设为存档点；死亡后约 2 秒在存档点复活，<b>不掉落装备与金币</b>。</li>
+      <li>宝箱奖励每位玩家独立一份；Boss 全服共享血量，附近人数越多血量越高。参与击败 Boss 的玩家及在线队友都能拿到奖励。</li>
+      <li>Boss 半血后会释放环形弹幕，注意翻滚躲避。</li>
+    </ul>
+    <h3>推荐冒险路线</h3>
+    <ol>
+      <li>出村往南到迷雾森林西侧开宝箱，拿到 <b>火球术</b>，在背包装备到“法术”槽。</li>
+      <li>往东到遗迹入口，对准藤蔓按 Q 或右键施放火球，藤蔓会永久烧毁（全服生效）。</li>
+      <li>往东南深入森林，击败 <b>森林巨魔</b> 可获得 <b>裂岩巨剑</b> 等装备；用巨剑攻击古树秘境入口的裂纹巨岩，可打开 <b>古树秘境</b> 宝箱（影纹斗篷、治愈之光）。</li>
+      <li>穿过遗迹通道，在竞技场南侧的遗迹大厅击败 <b>遗迹守卫·摩洛克</b>，获得 <b>炎心法杖、骑士板甲、狂战之戒</b>。</li>
+      <li>装备可随时在背包切换，4 个槽位：武器、护甲、饰品、法术。</li>
+    </ul>
+    <h3>社交</h3>
+    <ul>
+      <li><b>组队</b>：社交面板邀请在线玩家，最多 4 人，队伍共享 Boss 奖励（在线队友）。</li>
+      <li><b>交易</b>：需要靠近对方（同屏），双方放入物品与金币并各自确认后成交；修改报价会取消确认。</li>
+      <li><b>拍卖行</b>：全服寄售，48 小时有效，成交扣 5% 手续费，可随时下架收回。</li>
+      <li><b>决斗</b>：村外或竞技场向玩家发起，接受后即可互相造成伤害，死亡不会掉落装备；进入安全区会中止决斗。</li>
+    </ul>
+  </div>`;
+}
+
+document.addEventListener("DOMContentLoaded", boot);

@@ -1,0 +1,1559 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  MAP, MAP_W, MAP_H, TILE, T, SPAWN_POS, SHRINE_POS, CHEST_POS, ENEMY_SPAWNS,
+  VINE_TILES, CRACK_TILE, canStand, isSolidAt, tileAt, inVillage, inArena, inBossRoom, WorldFlags,
+} from "../shared/map";
+import {
+  ITEMS, ItemInstance, Equipment, EquipSlot, DerivedStats, deriveStats, STARTER_ITEMS, itemName, ItemDef,
+} from "../shared/items";
+
+interface PlayerData {
+  x: number;
+  y: number;
+  inventory: ItemInstance[];
+  equipped: Equipment;
+  gold: number;
+  opened: string[];
+  checkpoint: { x: number; y: number };
+  bossKills: number;
+}
+
+interface P extends PlayerData {
+  name: string;
+  hp: number;
+  mp: number;
+  stats: DerivedStats;
+  dead: boolean;
+  respawnAt: number;
+  invulnUntil: number;
+  nextAttack: number;
+  nextSpell: number;
+  nextDash: number;
+  dashUntil: number;
+  dashX: number;
+  dashY: number;
+  aim: number;
+  keys: { up: boolean; down: boolean; left: boolean; right: boolean };
+  duelWith: string | null;
+  tradeId: string | null;
+  partyId: string | null;
+}
+
+interface EnemyDef {
+  name: string;
+  maxHp: number;
+  speed: number;
+  dmg: number;
+  range: number;
+  cd: number;
+  aggro: number;
+  leash: number;
+  respawn: number;
+  gold: [number, number];
+  radius: number;
+}
+
+const ENEMY_DEFS: Record<string, EnemyDef> = {
+  slime: { name: "森林史莱姆", maxHp: 34, speed: 70, dmg: 8, range: 28, cd: 1.4, aggro: 170, leash: 260, respawn: 12, gold: [3, 7], radius: 11 },
+  skeleton: { name: "遗迹骷髅兵", maxHp: 58, speed: 88, dmg: 12, range: 36, cd: 1.2, aggro: 210, leash: 300, respawn: 16, gold: [6, 11], radius: 12 },
+  troll: { name: "森林巨魔", maxHp: 260, speed: 64, dmg: 22, range: 46, cd: 1.9, aggro: 230, leash: 360, respawn: 45, gold: [35, 50], radius: 17 },
+  boss: { name: "遗迹守卫·摩洛克", maxHp: 900, speed: 78, dmg: 26, range: 60, cd: 1.7, aggro: 420, leash: 420, respawn: 180, gold: [50, 80], radius: 22 },
+};
+
+interface Enemy {
+  id: string;
+  type: string;
+  homeX: number;
+  homeY: number;
+  x: number;
+  y: number;
+  maxHp: number;
+  hp: number;
+  speed: number;
+  dmg: number;
+  range: number;
+  cd: number;
+  aggro: number;
+  leash: number;
+  respawn: number;
+  gold: [number, number];
+  radius: number;
+  dead: boolean;
+  respawnAt: number;
+  nextAttack: number;
+  kx: number;
+  ky: number;
+  bossScaled: boolean;
+  nextSpecialAt: number;
+  damagers: Map<string, number>;
+}
+
+interface Projectile {
+  id: number;
+  owner: string;
+  enemy: boolean;
+  kind: "bolt" | "fireball" | "orb";
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  ttl: number;
+  dmg: number;
+  critChance: number;
+  radius: number;
+}
+
+interface Party {
+  id: string;
+  leader: string;
+  members: string[];
+}
+
+interface Trade {
+  id: string;
+  a: string;
+  b: string;
+  itemsA: string[];
+  itemsB: string[];
+  goldA: number;
+  goldB: number;
+  confirmA: boolean;
+  confirmB: boolean;
+}
+
+const SESSION_MS = 7 * 24 * 3600 * 1000;
+const MAX_PARTY = 4;
+const MAX_CHAT = 120;
+const WORLD_ID = "world";
+
+function errMsg(e: unknown) {
+  return e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+}
+
+export class World extends DurableObject {
+  private players = new Map<string, P>();
+  private enemies: Enemy[] = [];
+  private projectiles: Projectile[] = [];
+  private flags: WorldFlags = { vines: false, boulder: false };
+  private lastStep = 0;
+  private lastSaveSweep = 0;
+  private lastMarketSweep = 0;
+  private lastCleanup = 0;
+  private parties = new Map<string, Party>();
+  private partyInvites = new Map<string, { from: string; partyId: string; at: number }>();
+  private tradeReqs = new Map<string, { from: string; at: number }>();
+  private trades = new Map<string, Trade>();
+  private duelInvites = new Map<string, { from: string; at: number }>();
+  private seq = 1;
+  private projSeq = 1;
+
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env);
+    const sql = this.ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS players (username TEXT PRIMARY KEY, data TEXT NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS market (id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT NOT NULL, uid TEXT NOT NULL, item_id TEXT NOT NULL, price INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+    try {
+      const rows = sql.exec(`SELECT value FROM meta WHERE key='flags'`).toArray() as any[];
+      if (rows[0]?.value) {
+        const f = JSON.parse(rows[0].value);
+        this.flags = { vines: !!f.vines, boulder: !!f.boulder };
+      }
+    } catch (e) {
+      console.error("load flags failed", errMsg(e));
+    }
+    this.initEnemies();
+  }
+
+  // ---------- auth RPC (called by Worker) ----------
+  async createUser(username: string, salt: string, hash: string): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    const exists = sql.exec(`SELECT username FROM users WHERE username=?`, username).toArray();
+    if (exists.length) return false;
+    sql.exec(`INSERT INTO users (username, salt, hash, created_at) VALUES (?,?,?,?)`, username, salt, hash, Date.now());
+    const data = this.starterData();
+    sql.exec(`INSERT OR REPLACE INTO players (username, data) VALUES (?,?)`, username, JSON.stringify(data));
+    return true;
+  }
+
+  async getAuth(username: string): Promise<{ salt: string; hash: string } | null> {
+    const rows = this.ctx.storage.sql.exec(`SELECT salt, hash FROM users WHERE username=?`, username).toArray() as any[];
+    if (!rows.length) return null;
+    return { salt: rows[0].salt, hash: rows[0].hash };
+  }
+
+  async resetPassword(username: string, salt: string, hash: string): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec(`SELECT username FROM users WHERE username=?`, username).toArray();
+    if (!rows.length) return false;
+    sql.exec(`UPDATE users SET salt=?, hash=? WHERE username=?`, salt, hash, username);
+    sql.exec(`DELETE FROM sessions WHERE username=?`, username);
+    return true;
+  }
+
+  async createSession(tokenHash: string, username: string, ttlMs = SESSION_MS): Promise<void> {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    sql.exec(`DELETE FROM sessions WHERE expires_at < ?`, now);
+    sql.exec(`INSERT OR REPLACE INTO sessions (token_hash, username, expires_at) VALUES (?,?,?)`, tokenHash, username, now + ttlMs);
+  }
+
+  async getSession(tokenHash: string): Promise<{ username: string } | null> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec(`SELECT username, expires_at FROM sessions WHERE token_hash=?`, tokenHash).toArray() as any[];
+    if (!rows.length) return null;
+    if (Number(rows[0].expires_at) < Date.now()) {
+      sql.exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash);
+      return null;
+    }
+    return { username: rows[0].username };
+  }
+
+  async deleteSession(tokenHash: string): Promise<void> {
+    this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash);
+  }
+
+  private starterData(): PlayerData {
+    const inventory: ItemInstance[] = STARTER_ITEMS.map((s) => ({ uid: crypto.randomUUID(), itemId: s.itemId }));
+    const equipped: Equipment = {};
+    STARTER_ITEMS.forEach((s, i) => { equipped[s.slot] = inventory[i].uid; });
+    return {
+      x: SPAWN_POS.x, y: SPAWN_POS.y, inventory, equipped, gold: 30, opened: [],
+      checkpoint: { x: SHRINE_POS.x, y: SHRINE_POS.y }, bossKills: 0,
+    };
+  }
+
+  // ---------- WebSocket entry ----------
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname !== "/ws") return new Response("not found", { status: 404 });
+    const upgrade = request.headers.get("Upgrade");
+    if (!upgrade || upgrade.toLowerCase() !== "websocket") return new Response("expected websocket", { status: 426 });
+    const name = request.headers.get("x-user") || "";
+    if (!name) return new Response("unauthorized", { status: 401 });
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    // 新连接踢掉同一账号的旧连接
+    for (const old of this.ctx.getWebSockets()) {
+      const att = old.deserializeAttachment?.() as { username?: string } | null;
+      if (att?.username === name) {
+        try { old.close(4001, "在其他页面登录"); } catch { /* ignore */ }
+      }
+    }
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ username: name });
+
+    let p: P | null = null;
+    try {
+      p = this.getPlayer(name);
+    } catch (e) {
+      console.error("getPlayer failed", errMsg(e));
+    }
+    if (!p) {
+      try { server.close(1011, "no player"); } catch { /* ignore */ }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    const flags = this.flags;
+    this.sendRaw(server, {
+      t: "welcome", you: name, now: Date.now(), flags, opened: p.opened,
+      inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
+      stats: p.stats, checkpoint: p.checkpoint, bossKills: p.bossKills,
+    });
+    this.sendRaw(server, this.syncPayload(p));
+    this.sendRaw(server, { t: "marketList", listings: this.marketList() });
+    this.sendRaw(server, this.snapshotPayload(Date.now()));
+    this.broadcastOnline();
+    // 只要有玩家在线，就用 alarm 驱动 20Hz 游戏循环
+    await this.ctx.storage.setAlarm(Date.now() + 50);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async alarm(): Promise<void> {
+    try {
+      this.step(Date.now());
+    } catch (e) {
+      console.error("alarm step error", errMsg(e));
+    }
+    if (this.players.size > 0) {
+      try { await this.ctx.storage.setAlarm(Date.now() + 50); } catch (e) { console.error("alarm schedule error", errMsg(e)); }
+    }
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    try {
+      if (typeof message !== "string" || message.length > 16384) return;
+      const att = ws.deserializeAttachment?.() as { username?: string } | null;
+      const name = att?.username;
+      if (!name) return;
+      const p = this.getPlayer(name);
+      if (!p) return;
+      let msg: any;
+      try { msg = JSON.parse(message); } catch { return; }
+      if (!msg || typeof msg.t !== "string") return;
+      const now = Date.now();
+      this.handleMessage(p, msg, now);
+      this.step(now);
+    } catch (e) {
+      console.error("ws message error", errMsg(e));
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+    try { ws.close(code === 1005 ? 1000 : code, reason); } catch { /* already closed */ }
+    try { this.onDisconnect(ws); } catch (e) { console.error("ws close error", errMsg(e)); }
+  }
+
+  async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
+    try { ws.close(1011, "websocket error"); } catch { /* ignore */ }
+    try { this.onDisconnect(ws); } catch (e) { console.error("ws error handler", errMsg(e)); }
+  }
+
+  private onDisconnect(ws: WebSocket) {
+    const att = ws.deserializeAttachment?.() as { username?: string } | null;
+    const name = att?.username;
+    if (!name) return;
+    const stillOpen = this.ctx.getWebSockets().some((w) => {
+      if (w === ws) return false;
+      const a = w.deserializeAttachment?.() as { username?: string } | null;
+      return a?.username === name;
+    });
+    if (stillOpen) return;
+    const p = this.players.get(name);
+    if (p) {
+      if (p.tradeId) {
+        const tr = this.trades.get(p.tradeId);
+        if (tr) this.cancelTrade(tr, `${name} 已离线，交易取消`);
+      }
+      if (p.duelWith) this.cancelDuel(p, "离线");
+      if (p.partyId) this.removeFromParty(p);
+      this.savePlayer(p);
+      this.players.delete(name);
+    }
+    for (const [target, inv] of [...this.partyInvites]) if (target === name || inv.from === name) this.partyInvites.delete(target);
+    for (const [target, inv] of [...this.tradeReqs]) if (target === name || inv.from === name) this.tradeReqs.delete(target);
+    for (const [target, inv] of [...this.duelInvites]) if (target === name || inv.from === name) this.duelInvites.delete(target);
+    this.broadcastOnline();
+  }
+
+  // ---------- low-level messaging ----------
+  private sendRaw(ws: WebSocket, obj: unknown) {
+    try { ws.send(JSON.stringify(obj)); } catch { /* socket closed */ }
+  }
+
+  private broadcast(obj: unknown) {
+    const text = JSON.stringify(obj);
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const att = ws.deserializeAttachment?.() as { username?: string } | null;
+        if (att?.username) ws.send(text);
+      } catch { /* ignore */ }
+    }
+  }
+
+  private sendTo(name: string, obj: unknown) {
+    const text = JSON.stringify(obj);
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const att = ws.deserializeAttachment?.() as { username?: string } | null;
+        if (att?.username === name) ws.send(text);
+      } catch { /* ignore */ }
+    }
+  }
+
+  private toast(name: string, msg: string) {
+    this.sendTo(name, { t: "toast", msg });
+  }
+
+  private broadcastToast(msg: string) {
+    this.broadcast({ t: "toast", msg });
+  }
+
+  private broadcastOnline() {
+    const names: string[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment?.() as { username?: string } | null;
+      if (att?.username && !names.includes(att.username)) names.push(att.username);
+    }
+    this.broadcast({ t: "online", players: names });
+  }
+
+  // ---------- players & persistence ----------
+  private loadPlayer(name: string): P | null {
+    const rows = this.ctx.storage.sql.exec(`SELECT data FROM players WHERE username=?`, name).toArray() as any[];
+    if (!rows.length) return null;
+    let data: PlayerData;
+    try {
+      data = JSON.parse(rows[0].data);
+    } catch {
+      return null;
+    }
+    data.inventory ||= [];
+    data.equipped ||= {};
+    data.opened ||= [];
+    data.gold = Math.max(0, Math.floor(Number(data.gold) || 0));
+    data.checkpoint ||= { x: SHRINE_POS.x, y: SHRINE_POS.y };
+    data.bossKills ||= 0;
+    const stats = deriveStats(data.inventory, data.equipped);
+    if (!Number.isFinite(data.x) || !Number.isFinite(data.y) || !canStand(data.x, data.y, 9, this.flags)) {
+      data.x = SPAWN_POS.x;
+      data.y = SPAWN_POS.y;
+    }
+    return {
+      ...data, name, hp: stats.maxHp, mp: stats.maxMp, stats,
+      dead: false, respawnAt: 0, invulnUntil: 0, nextAttack: 0, nextSpell: 0, nextDash: 0,
+      dashUntil: 0, dashX: 0, dashY: 0, aim: 0,
+      keys: { up: false, down: false, left: false, right: false },
+      duelWith: null, tradeId: null, partyId: null,
+    };
+  }
+
+  private getPlayer(name: string): P | null {
+    let p = this.players.get(name);
+    if (p) return p;
+    p = this.loadPlayer(name);
+    if (!p) return null;
+    this.players.set(name, p);
+    return p;
+  }
+
+  private savePlayer(p: P) {
+    try {
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO players (username, data) VALUES (?,?)`,
+        p.name,
+        JSON.stringify({
+          x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
+          inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
+          opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
+        } satisfies PlayerData),
+      );
+    } catch (e) {
+      console.error("savePlayer failed", errMsg(e));
+    }
+  }
+
+  // 在线改内存，离线改数据库 JSON
+  private withData(name: string, fn: (data: PlayerData) => boolean | void): boolean {
+    const p = this.players.get(name);
+    if (p) {
+      const r = fn(p);
+      if (r !== false) this.savePlayer(p);
+      return r !== false;
+    }
+    const rows = this.ctx.storage.sql.exec(`SELECT data FROM players WHERE username=?`, name).toArray() as any[];
+    if (!rows.length) return false;
+    let data: PlayerData;
+    try { data = JSON.parse(rows[0].data); } catch { return false; }
+    data.inventory ||= [];
+    data.equipped ||= {};
+    data.opened ||= [];
+    const r = fn(data);
+    if (r === false) return false;
+    this.ctx.storage.sql.exec(`UPDATE players SET data=? WHERE username=?`, JSON.stringify(data), name);
+    return true;
+  }
+
+  private syncPayload(p: P) {
+    return {
+      t: "sync", inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
+      opened: p.opened, stats: p.stats, hp: Math.round(p.hp), mp: Math.round(p.mp),
+      checkpoint: p.checkpoint, bossKills: p.bossKills, party: this.partyViewForPlayer(p),
+    };
+  }
+
+  private sendSync(p: P) {
+    this.sendTo(p.name, this.syncPayload(p));
+  }
+
+  private equippedDef(p: P, slot: EquipSlot): ItemDef | null {
+    const uid = p.equipped[slot];
+    if (!uid) return null;
+    const inst = p.inventory.find((i) => i.uid === uid);
+    return inst ? ITEMS[inst.itemId] ?? null : null;
+  }
+
+  // ---------- world tick ----------
+  private initEnemies() {
+    this.enemies = ENEMY_SPAWNS.map((s, i) => {
+      const def = ENEMY_DEFS[s.type];
+      const x = s.tx * TILE + TILE / 2;
+      const y = s.ty * TILE + TILE / 2;
+      return {
+        id: `${s.type}_${i}`, type: s.type, homeX: x, homeY: y, x, y,
+        maxHp: def.maxHp, hp: def.maxHp, speed: def.speed, dmg: def.dmg, range: def.range,
+        cd: def.cd, aggro: def.aggro, leash: def.leash, respawn: def.respawn, gold: def.gold,
+        radius: def.radius, dead: false, respawnAt: 0, nextAttack: 0, kx: 0, ky: 0,
+        bossScaled: false, nextSpecialAt: 0, damagers: new Map(),
+      };
+    });
+  }
+
+  private step(now: number) {
+    if (!this.lastStep) { this.lastStep = now; return; }
+    const dtMs = Math.min(now - this.lastStep, 250);
+    if (dtMs < 40) return;
+    this.lastStep = now;
+    const dt = dtMs / 1000;
+    this.updatePlayers(now, dt);
+    this.updateEnemies(now, dt);
+    this.updateProjectiles(now, dt);
+    this.updateTrades(now);
+    // 邀请过期
+    for (const [target, inv] of [...this.partyInvites]) if (now - inv.at > 30000) this.partyInvites.delete(target);
+    for (const [target, inv] of [...this.tradeReqs]) if (now - inv.at > 30000) this.tradeReqs.delete(target);
+    for (const [target, inv] of [...this.duelInvites]) if (now - inv.at > 30000) this.duelInvites.delete(target);
+    if (now - this.lastSaveSweep > 10000) {
+      this.lastSaveSweep = now;
+      for (const p of this.players.values()) this.savePlayer(p);
+    }
+    if (now - this.lastMarketSweep > 30000) {
+      this.lastMarketSweep = now;
+      if (this.expireMarket(now) > 0) this.broadcastMarket();
+    }
+    if (now - this.lastCleanup > 60000) {
+      this.lastCleanup = now;
+      try { this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE expires_at < ?`, now); } catch { /* ignore */ }
+    }
+    const snap = this.snapshotPayload(now);
+    this.broadcast(snap);
+    void dt;
+  }
+
+  private snapshotPayload(now: number) {
+    return {
+      t: "s", now,
+      players: [...this.players.values()].map((p) => {
+        const w = this.equippedDef(p, "weapon");
+        return {
+          name: p.name, x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
+          hp: Math.round(p.hp), maxHp: p.stats.maxHp, mp: Math.round(p.mp), maxMp: p.stats.maxMp,
+          aim: Math.round(p.aim * 100) / 100, dead: p.dead, w: w?.id ?? null,
+        };
+      }),
+      enemies: this.enemies.map((e) => ({
+        id: e.id, type: e.type, x: Math.round(e.x * 10) / 10, y: Math.round(e.y * 10) / 10,
+        hp: Math.round(e.hp), maxHp: Math.round(e.maxHp), dead: e.dead,
+      })),
+      projectiles: this.projectiles.map((pr) => ({
+        id: pr.id, kind: pr.kind, x: Math.round(pr.x), y: Math.round(pr.y), enemy: pr.enemy,
+      })),
+      flags: this.flags,
+    };
+  }
+
+  private updatePlayers(now: number, dt: number) {
+    for (const p of [...this.players.values()]) {
+      if (p.dead) {
+        if (now >= p.respawnAt) this.respawnPlayer(p, now);
+        continue;
+      }
+      // 决斗中进入安全区则中止
+      if (p.duelWith && inVillage(p.x, p.y)) this.cancelDuel(p, "进入了安全区");
+      // 移动
+      if (now < p.dashUntil) {
+        this.tryMovePlayer(p, p.dashX * 520 * dt, p.dashY * 520 * dt, 9);
+      } else {
+        let dx = (p.keys.right ? 1 : 0) - (p.keys.left ? 1 : 0);
+        let dy = (p.keys.down ? 1 : 0) - (p.keys.up ? 1 : 0);
+        if (dx || dy) {
+          const len = Math.hypot(dx, dy);
+          dx /= len; dy /= len;
+          this.tryMovePlayer(p, dx * p.stats.speed * dt, dy * p.stats.speed * dt, 9);
+        }
+      }
+      // 法力与村庄恢复
+      p.mp = Math.min(p.stats.maxMp, p.mp + p.stats.manaRegen * dt);
+      if (inVillage(p.x, p.y)) {
+        p.hp = Math.min(p.stats.maxHp, p.hp + p.stats.maxHp * 0.04 * dt);
+        p.mp = Math.min(p.stats.maxMp, p.mp + 8 * dt);
+      }
+    }
+  }
+
+  private tryMovePlayer(p: P, dx: number, dy: number, r: number) {
+    if (dx) {
+      const nx = p.x + dx;
+      if (canStand(nx, p.y, r, this.flags)) p.x = nx;
+    }
+    if (dy) {
+      const ny = p.y + dy;
+      if (canStand(p.x, ny, r, this.flags)) p.y = ny;
+    }
+  }
+
+  private respawnPlayer(p: P, now: number) {
+    let cx = p.checkpoint.x, cy = p.checkpoint.y;
+    if (!canStand(cx, cy, 9, this.flags)) { cx = SPAWN_POS.x; cy = SPAWN_POS.y; }
+    p.dead = false;
+    p.x = cx; p.y = cy;
+    p.hp = p.stats.maxHp;
+    p.mp = p.stats.maxMp;
+    p.invulnUntil = now + 2200;
+    p.keys = { up: false, down: false, left: false, right: false };
+    this.sendTo(p.name, { t: "respawn", x: cx, y: cy, now: Date.now() });
+    this.savePlayer(p);
+  }
+
+  private killPlayer(p: P, killerName: string | undefined, pvp: boolean) {
+    const now = Date.now();
+    if (p.dead) return;
+    p.hp = 0; p.dead = true; p.respawnAt = now + 2200; p.dashUntil = 0;
+    p.keys = { up: false, down: false, left: false, right: false };
+    if (p.tradeId) {
+      const tr = this.trades.get(p.tradeId);
+      if (tr) this.cancelTrade(tr, "有人倒下，交易取消");
+    }
+    if (p.duelWith) {
+      const other = this.players.get(p.duelWith);
+      if (other) other.duelWith = null;
+      p.duelWith = null;
+      this.broadcastToast(`${p.name} 倒下了！${other?.name ?? killerName ?? "对手"} 赢得决斗。`);
+    } else if (pvp && killerName) {
+      this.broadcastToast(`${killerName} 在战斗中击败了 ${p.name}。`);
+    } else {
+      this.broadcastToast(`${p.name} 倒下了，正在返回存档点。`);
+    }
+    this.broadcast({ t: "fx", kind: "death", x: p.x, y: p.y, who: p.name });
+    this.savePlayer(p);
+  }
+
+  private updateEnemies(now: number, dt: number) {
+    for (const e of this.enemies) {
+      if (e.dead) {
+        if (now >= e.respawnAt) {
+          const def = ENEMY_DEFS[e.type];
+          e.dead = false; e.x = e.homeX; e.y = e.homeY;
+          e.maxHp = def.maxHp; e.hp = def.maxHp;
+          e.bossScaled = false; e.nextSpecialAt = 0; e.kx = 0; e.ky = 0;
+          e.damagers.clear();
+        }
+        continue;
+      }
+      const homeDist = Math.hypot(e.x - e.homeX, e.y - e.homeY);
+      // 选目标：离自己最近、不在安全区、没有离家太远的活人
+      let target: P | null = null;
+      let best = Infinity;
+      for (const p of this.players.values()) {
+        if (p.dead || inVillage(p.x, p.y)) continue;
+        if (e.type === "boss" && !inBossRoom(p.x, p.y)) continue; // 首领只迎战进入房间的玩家
+        if (Math.hypot(p.x - e.homeX, p.y - e.homeY) > e.leash + 40) continue;
+        const d = Math.hypot(p.x - e.x, p.y - e.y);
+        if (d <= e.aggro && d < best) { best = d; target = p; }
+      }
+      // 被攻击的怪物即使超出仇恨也会短暂追击
+      if (!target) {
+        let last: { name: string; t: number } | null = null;
+        for (const [name, t] of e.damagers) if (now - t < 4000 && (!last || t > last.t)) last = { name, t };
+        if (last) {
+          const p = this.players.get(last.name);
+          if (p && !p.dead && !inVillage(p.x, p.y) && Math.hypot(p.x - e.homeX, p.y - e.homeY) <= e.leash + 40) {
+            target = p;
+            best = Math.hypot(p.x - e.x, p.y - e.y);
+          }
+        }
+      }
+
+      // 击退
+      if (Math.abs(e.kx) > 1 || Math.abs(e.ky) > 1) {
+        this.tryMoveEnemy(e, e.kx * dt, e.ky * dt);
+        const decay = Math.max(0, 1 - 9 * dt);
+        e.kx *= decay; e.ky *= decay;
+      }
+
+      if (target && homeDist <= e.leash) {
+        if (best <= e.range + e.radius && now >= e.nextAttack) {
+          e.nextAttack = now + e.cd * 1000;
+          this.broadcast({ t: "fx", kind: "enemySwing", id: e.id, x: e.x, y: e.y, aim: Math.atan2(target.y - e.y, target.x - e.x) });
+          this.hurtPlayer(target, e.dmg, undefined, { pvp: false });
+        } else if (best > e.range + e.radius - 8) {
+          const ang = Math.atan2(target.y - e.y, target.x - e.x);
+          const sp = e.speed * dt;
+          this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
+        }
+        // 首领二阶段：血量过半后周期释放弹幕
+        if (e.type === "boss" && e.hp <= e.maxHp * 0.5) {
+          if (!e.nextSpecialAt) e.nextSpecialAt = now + 1200;
+          if (now >= e.nextSpecialAt) {
+            e.nextSpecialAt = now + 3200;
+            const n = 12;
+            for (let i = 0; i < n; i++) {
+              const a = (Math.PI * 2 * i) / n + e.nextSpecialAt * 0.001;
+              this.spawnProjectile("", "orb", e.x, e.y, a, 185, 16, 0, true, 3.2, 8);
+            }
+            this.broadcast({ t: "fx", kind: "nova", x: e.x, y: e.y });
+          }
+        }
+      } else if (homeDist > 6) {
+        const ang = Math.atan2(e.homeY - e.y, e.homeX - e.x);
+        const sp = e.speed * 0.8 * dt;
+        this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
+      } else if (homeDist <= e.leash) {
+        // 脱战回血
+        e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.08 * dt);
+        if (e.type === "boss" && e.bossScaled && e.hp >= e.maxHp) {
+          // 满血后恢复基础面板，等待下一次交战重新缩放
+          const def = ENEMY_DEFS[e.type];
+          e.maxHp = def.maxHp; e.hp = def.maxHp; e.bossScaled = false;
+        }
+      }
+    }
+    // 简单分离，避免怪物完全重叠
+    for (let i = 0; i < this.enemies.length; i++) {
+      const a = this.enemies[i];
+      if (a.dead) continue;
+      for (let j = i + 1; j < this.enemies.length; j++) {
+        const b = this.enemies[j];
+        if (b.dead) continue;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const d = Math.hypot(dx, dy);
+        const min = a.radius + b.radius;
+        if (d > 0.01 && d < min) {
+          const push = ((min - d) / 2) * 0.6;
+          const nx = dx / d, ny = dy / d;
+          this.tryMoveEnemy(a, -nx * push, -ny * push);
+          this.tryMoveEnemy(b, nx * push, ny * push);
+        }
+      }
+    }
+  }
+
+  private tryMoveEnemy(e: Enemy, dx: number, dy: number) {
+    const r = Math.min(e.radius, 15);
+    if (dx) {
+      const nx = e.x + dx;
+      if (canStand(nx, e.y, r, this.flags)) e.x = nx;
+    }
+    if (dy) {
+      const ny = e.y + dy;
+      if (canStand(e.x, ny, r, this.flags)) e.y = ny;
+    }
+  }
+
+  private updateProjectiles(now: number, dt: number) {
+    const alive: Projectile[] = [];
+    for (const pr of this.projectiles) {
+      pr.x += pr.vx * dt;
+      pr.y += pr.vy * dt;
+      pr.ttl -= dt;
+      if (pr.ttl <= 0) continue;
+      const tile = tileAt(pr.x, pr.y);
+      if (tile === T.Vine && !this.flags.vines) {
+        if (pr.kind === "fireball") { this.openVines(pr.owner); continue; }
+        if (isSolidAt(pr.x, pr.y, this.flags)) continue;
+      } else if (isSolidAt(pr.x, pr.y, this.flags)) {
+        continue;
+      }
+      let hit = false;
+      if (pr.enemy) {
+        for (const p of this.players.values()) {
+          if (p.dead) continue;
+          if (Math.hypot(p.x - pr.x, p.y - pr.y) <= 10 + pr.radius) {
+            this.hurtPlayer(p, pr.dmg, undefined, { pvp: false });
+            hit = true;
+            break;
+          }
+        }
+      } else {
+        for (const e of this.enemies) {
+          if (e.dead) continue;
+          if (Math.hypot(e.x - pr.x, e.y - pr.y) <= e.radius + pr.radius + 2) {
+            const crit = Math.random() < pr.critChance;
+            const owner = this.players.get(pr.owner);
+            this.hurtEnemy(e, pr.dmg * (crit ? 1.75 : 1), owner, crit, "enemy");
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) {
+          const owner = this.players.get(pr.owner);
+          if (owner) {
+            for (const other of this.players.values()) {
+              if (other === owner || other.dead) continue;
+              if (!this.canPvp(owner, other)) continue;
+              if (Math.hypot(other.x - pr.x, other.y - pr.y) <= 10 + pr.radius) {
+                const crit = Math.random() < pr.critChance;
+                this.hurtPlayer(other, pr.dmg * (crit ? 1.75 : 1), owner, { pvp: true, crit });
+                hit = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!hit) alive.push(pr);
+    }
+    this.projectiles = alive;
+  }
+
+  // ---------- combat ----------
+  private canPvp(a: P, b: P): boolean {
+    if (a.dead || b.dead || a === b) return false;
+    if (inVillage(a.x, a.y) || inVillage(b.x, b.y)) return false;
+    if (a.duelWith === b.name && b.duelWith === a.name) return true;
+    return inArena(a.x, a.y) && inArena(b.x, b.y);
+  }
+
+  private hurtPlayer(target: P, rawDmg: number, attacker: P | undefined, opts: { pvp: boolean; crit?: boolean }) {
+    const now = Date.now();
+    if (target.dead || now < target.invulnUntil) return 0;
+    if (!opts.pvp && Math.random() < target.stats.dodge) {
+      this.broadcast({ t: "fx", kind: "miss", target: target.name, x: target.x, y: target.y });
+      return 0;
+    }
+    const final = Math.max(1, Math.round(rawDmg * (1 - target.stats.dr)));
+    target.hp = Math.max(0, target.hp - final);
+    this.broadcast({
+      t: "fx", kind: "hit", target: target.name, x: target.x, y: target.y - 14,
+      dmg: final, crit: !!opts.crit, pvp: opts.pvp, by: attacker?.name ?? null,
+    });
+    if (target.hp <= 0) this.killPlayer(target, attacker?.name, opts.pvp);
+    else if (opts.pvp && attacker && target.duelWith !== attacker.name) {
+      // 竞技场切磋结束战斗后，脱战回血较慢，这里不做额外处理
+    }
+    return final;
+  }
+
+  private hurtEnemy(e: Enemy, rawDmg: number, attacker: P | undefined, crit: boolean, fxTarget: string) {
+    if (e.dead) return;
+    const now = Date.now();
+    if (e.type === "boss" && !e.bossScaled) {
+      const near = [...this.players.values()].filter((p) => !p.dead && (inBossRoom(p.x, p.y) || Math.hypot(p.x - e.x, p.y - e.y) < 160)).length;
+      const count = Math.max(1, near);
+      e.maxHp = ENEMY_DEFS.boss.maxHp + 450 * (count - 1);
+      e.hp = e.maxHp;
+      e.bossScaled = true;
+      if (count > 1) this.broadcastToast(`遗迹守卫被 ${count} 名冒险者惊动，生命提高到了 ${e.maxHp}！`);
+    }
+    let dmg = rawDmg;
+    if (attacker && attacker.stats.lowHpBonus > 0 && attacker.hp < attacker.stats.maxHp * 0.4) {
+      dmg *= 1 + attacker.stats.lowHpBonus;
+    }
+    const final = Math.max(1, Math.round(dmg));
+    e.hp = Math.max(0, e.hp - final);
+    if (attacker) {
+      e.damagers.set(attacker.name, now);
+      if (attacker.stats.lifesteal > 0 && !attacker.dead) {
+        attacker.hp = Math.min(attacker.stats.maxHp, attacker.hp + final * attacker.stats.lifesteal);
+      }
+    }
+    this.broadcast({
+      t: "fx", kind: "hit", target: e.id, x: e.x, y: e.y - e.radius - 8,
+      dmg: final, crit, by: attacker?.name ?? null,
+    });
+    if (e.hp <= 0) this.killEnemy(e, attacker, now);
+  }
+
+  private killEnemy(e: Enemy, killer: P | undefined, now: number) {
+    e.dead = true;
+    e.hp = 0;
+    e.respawnAt = now + e.respawn * 1000;
+    e.kx = 0; e.ky = 0;
+    this.broadcast({ t: "fx", kind: "death", enemy: e.id, etype: e.type, x: e.x, y: e.y, boss: e.type === "boss" });
+    // 参与者 + 他们的在线队友
+    const participants = new Set<string>();
+    for (const [name, t] of e.damagers) if (now - t < 30000 && this.players.has(name)) participants.add(name);
+    if (killer) participants.add(killer.name);
+    const recipients = new Set<string>(participants);
+    for (const name of participants) {
+      const p = this.players.get(name);
+      if (!p?.partyId) continue;
+      const party = this.parties.get(p.partyId);
+      if (party) for (const m of party.members) if (this.players.has(m)) recipients.add(m);
+    }
+    if (e.type === "boss") {
+      for (const name of recipients) {
+        const p = this.players.get(name);
+        if (p) this.grantBossRewards(p);
+      }
+      this.broadcastToast(`遗迹守卫·摩洛克被击败了！${e.respawn} 秒后重生。`);
+    } else if (e.type === "troll") {
+      for (const name of recipients) {
+        const p = this.players.get(name);
+        if (p) this.grantEliteRewards(p);
+      }
+      this.broadcastToast("森林巨魔被击败了！");
+    } else {
+      for (const name of recipients) {
+        const p = this.players.get(name);
+        if (!p) continue;
+        const gold = e.gold[0] + Math.floor(Math.random() * (e.gold[1] - e.gold[0] + 1));
+        this.giveGold(p, gold, `击败${ENEMY_DEFS[e.type].name} +${gold} 金币`);
+      }
+    }
+    e.damagers.clear();
+  }
+
+  private giveGold(p: P, amount: number, msg?: string) {
+    if (amount <= 0) return;
+    p.gold = Math.floor(p.gold) + Math.floor(amount);
+    this.savePlayer(p);
+    this.sendSync(p);
+    if (msg) this.toast(p.name, msg);
+  }
+
+  private grantItem(p: P, itemId: string): boolean {
+    const def = ITEMS[itemId];
+    if (!def) return false;
+    if (p.inventory.some((i) => i.itemId === itemId)) {
+      p.gold = Math.floor(p.gold) + 50;
+      this.toast(p.name, `已拥有「${def.name}」，转化为 50 金币`);
+      this.savePlayer(p);
+      this.sendSync(p);
+      return false;
+    }
+    p.inventory.push({ uid: crypto.randomUUID(), itemId });
+    this.savePlayer(p);
+    this.sendSync(p);
+    this.toast(p.name, `获得装备：${def.name}`);
+    return true;
+  }
+
+  private grantEliteRewards(p: P) {
+    this.grantItem(p, "great_sword");
+    this.grantItem(p, "blood_amulet");
+    this.giveGold(p, 40, "击败森林巨魔 +40 金币");
+  }
+
+  private grantBossRewards(p: P) {
+    if (p.bossKills === 0) {
+      p.bossKills = 1;
+      this.toast(p.name, "首杀奖励：遗迹守卫的宝藏！");
+      this.grantItem(p, "ember_staff");
+      this.grantItem(p, "iron_armor");
+      this.grantItem(p, "berserker_ring");
+      this.giveGold(p, 200, "首杀守卫 +200 金币");
+    } else {
+      this.giveGold(p, 60, "再次击败遗迹守卫 +60 金币");
+    }
+    this.savePlayer(p);
+    this.sendSync(p);
+  }
+
+  private openVines(by: string) {
+    if (this.flags.vines) return;
+    this.flags = { ...this.flags, vines: true };
+    this.persistFlags();
+    const cx = (VINE_TILES[1].tx + 0.5) * TILE;
+    const cy = (VINE_TILES[1].ty + 0.5) * TILE;
+    this.broadcast({ t: "fx", kind: "gate", gate: "vines", x: cx, y: cy });
+    this.broadcastToast(`${this.players.get(by)?.name ?? "冒险者"} 用火球烧毁了遗迹入口的藤蔓！`);
+    this.pushFlags();
+  }
+
+  private breakBoulder(by: P) {
+    if (this.flags.boulder) return;
+    this.flags = { ...this.flags, boulder: true };
+    this.persistFlags();
+    const cx = (CRACK_TILE.tx + 0.5) * TILE;
+    const cy = (CRACK_TILE.ty + 0.5) * TILE;
+    this.broadcast({ t: "fx", kind: "gate", gate: "boulder", x: cx, y: cy });
+    this.broadcastToast(`${by.name} 用裂岩巨剑击碎了裂纹巨岩，古树秘境显现！`);
+    this.pushFlags();
+  }
+
+  private persistFlags() {
+    try {
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('flags', ?)`, JSON.stringify(this.flags));
+    } catch (e) { console.error("persistFlags failed", errMsg(e)); }
+  }
+
+  private pushFlags() {
+    this.broadcast({ t: "flags", flags: this.flags });
+  }
+
+  private spawnProjectile(owner: string, kind: Projectile["kind"], x: number, y: number, aim: number, speed: number, dmg: number, critChance: number, enemy: boolean, ttl: number, radius: number) {
+    const id = this.projSeq++;
+    this.projectiles.push({
+      id, owner, enemy, kind, x, y, vx: Math.cos(aim) * speed, vy: Math.sin(aim) * speed,
+      ttl, dmg, critChance, radius,
+    });
+  }
+
+  private normAngle(a: number) {
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
+  }
+
+  // ---------- client messages ----------
+  private handleMessage(p: P, msg: any, now: number) {
+    switch (msg.t) {
+      case "input": {
+        const k = msg.keys || {};
+        p.keys = { up: !!k.up, down: !!k.down, left: !!k.left, right: !!k.right };
+        if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
+        break;
+      }
+      case "attack":
+        if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
+        this.tryAttack(p, now); break;
+      case "cast":
+        if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
+        this.tryCast(p, now); break;
+      case "dash":
+        if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
+        this.tryDash(p, now); break;
+      case "interact": this.tryInteract(p, now); break;
+      case "equip": this.tryEquip(p, msg, now); break;
+      case "chat": this.handleChat(p, msg); break;
+      case "social": this.handleSocial(p, msg, now); break;
+      case "party": this.handleParty(p, msg, now); break;
+      case "trade": this.handleTrade(p, msg, now); break;
+      case "market": this.handleMarket(p, msg, now); break;
+      case "duel": this.handleDuel(p, msg, now); break;
+      default: break;
+    }
+  }
+
+  private tryAttack(p: P, now: number) {
+    if (p.dead || now < p.nextAttack) return;
+    const w = this.equippedDef(p, "weapon");
+    const st = p.stats;
+    const range = st.range, arc = st.arc, dmg = st.dmg;
+    p.nextAttack = now + st.cd * 1000;
+    this.broadcast({ t: "fx", kind: "swing", user: p.name, x: p.x, y: p.y, aim: p.aim, weapon: w?.id ?? "fist", range });
+    // 巨剑击碎巨岩
+    if (st.breaksCrack && !this.flags.boulder) {
+      const cx = (CRACK_TILE.tx + 0.5) * TILE, cy = (CRACK_TILE.ty + 0.5) * TILE;
+      const d = Math.hypot(cx - p.x, cy - p.y);
+      if (d <= range + 44 && Math.abs(this.normAngle(Math.atan2(cy - p.y, cx - p.x) - p.aim)) <= 0.95) this.breakBoulder(p);
+    }
+    if (w?.projectile === "bolt") {
+      this.spawnProjectile(p.name, "bolt", p.x + Math.cos(p.aim) * 18, p.y + Math.sin(p.aim) * 18, p.aim, 430, dmg, st.crit, false, 1.1, 5);
+      return;
+    }
+    // 近战敌人
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const dx = e.x - p.x, dy = e.y - p.y;
+      const d = Math.hypot(dx, dy);
+      if (d > range + e.radius) continue;
+      if (d > 20 && Math.abs(this.normAngle(Math.atan2(dy, dx) - p.aim)) > arc / 2) continue;
+      const crit = Math.random() < st.crit;
+      this.hurtEnemy(e, dmg * (crit ? 1.75 : 1), p, crit, "enemy");
+      if (!e.dead && st.knockback > 0 && d > 1) {
+        e.kx += (dx / d) * st.knockback * 2.2;
+        e.ky += (dy / d) * st.knockback * 2.2;
+      }
+    }
+    // 近战 PvP
+    for (const other of this.players.values()) {
+      if (other === p || !this.canPvp(p, other)) continue;
+      const dx = other.x - p.x, dy = other.y - p.y;
+      const d = Math.hypot(dx, dy);
+      if (d > range + 10) continue;
+      if (d > 20 && Math.abs(this.normAngle(Math.atan2(dy, dx) - p.aim)) > arc / 2) continue;
+      const crit = Math.random() < st.crit;
+      this.hurtPlayer(other, dmg * (crit ? 1.75 : 1), p, { pvp: true, crit });
+    }
+  }
+
+  private tryCast(p: P, now: number) {
+    if (p.dead) return;
+    const def = this.equippedDef(p, "spell");
+    if (!def?.spell) { this.toast(p.name, "尚未装备法术。打开背包装备一个法术。"); return; }
+    const sp = def.spell;
+    if (now < p.nextSpell) return;
+    if (!["fireball", "heal", "blink"].includes(sp.type)) return;
+    if (Math.abs(p.aim) > 1000) p.aim = 0;
+    if (sp.type === "heal" && p.hp >= p.stats.maxHp - 0.5) { this.toast(p.name, "生命值已满"); return; }
+    if (p.mp < sp.cost) { this.toast(p.name, "法力不足"); return; }
+    p.mp -= sp.cost;
+    p.nextSpell = now + sp.cd * 1000;
+    const power = sp.power * p.stats.spellPower;
+    if (sp.type === "fireball") {
+      this.spawnProjectile(p.name, "fireball", p.x + Math.cos(p.aim) * 18, p.y + Math.sin(p.aim) * 18, p.aim, 370, power, p.stats.crit, false, 1.9, 8);
+      this.broadcast({ t: "fx", kind: "cast", user: p.name, spell: "fireball", x: p.x, y: p.y, aim: p.aim });
+    } else if (sp.type === "heal") {
+      const healed = Math.min(p.stats.maxHp - p.hp, power);
+      p.hp += healed;
+      this.broadcast({ t: "fx", kind: "heal", user: p.name, x: p.x, y: p.y, amount: Math.round(healed) });
+    } else if (sp.type === "blink") {
+      const dist = power;
+      let moved = false;
+      for (const frac of [1, 0.75, 0.5, 0.28]) {
+        const nx = p.x + Math.cos(p.aim) * dist * frac;
+        const ny = p.y + Math.sin(p.aim) * dist * frac;
+        if (canStand(nx, ny, 9, this.flags)) {
+          const fx = p.x, fy = p.y;
+          p.x = nx; p.y = ny; p.invulnUntil = Math.max(p.invulnUntil, now + 180);
+          this.broadcast({ t: "fx", kind: "blink", user: p.name, x: fx, y: fy, x2: nx, y2: ny });
+          moved = true;
+          break;
+        }
+      }
+      if (!moved) { p.mp = Math.min(p.stats.maxMp, p.mp + sp.cost); p.nextSpell = 0; this.toast(p.name, "前方无法闪现"); }
+    }
+  }
+
+  private tryDash(p: P, now: number) {
+    if (p.dead || now < p.nextDash) return;
+    let dx = (p.keys.right ? 1 : 0) - (p.keys.left ? 1 : 0);
+    let dy = (p.keys.down ? 1 : 0) - (p.keys.up ? 1 : 0);
+    if (!dx && !dy) { dx = Math.cos(p.aim); dy = Math.sin(p.aim); }
+    const len = Math.hypot(dx, dy) || 1;
+    p.dashX = dx / len; p.dashY = dy / len;
+    p.dashUntil = now + 170;
+    p.invulnUntil = Math.max(p.invulnUntil, now + 240);
+    p.nextDash = now + 1000;
+    this.broadcast({ t: "fx", kind: "dash", user: p.name, x: p.x, y: p.y, aim: Math.atan2(p.dashY, p.dashX) });
+  }
+
+  private tryInteract(p: P, now: number) {
+    if (p.dead) return;
+    // 宝箱
+    for (const c of CHEST_POS) {
+      if (Math.hypot(c.x - p.x, c.y - p.y) > 58) continue;
+      if (p.opened.includes(c.id)) continue;
+      const loot: Record<string, { items: string[]; gold: number }> = {
+        forest1: { items: ["fireball"], gold: 30 },
+        grove: { items: ["shadow_cloak", "heal"], gold: 80 },
+        ruins: { items: ["twin_daggers", "mana_crystal"], gold: 60 },
+      };
+      const l = loot[c.id];
+      if (!l) continue;
+      p.opened.push(c.id);
+      this.savePlayer(p);
+      this.broadcast({ t: "fx", kind: "chest", chest: c.id, x: c.x, y: c.y });
+      this.toast(p.name, `打开了${c.name}！`);
+      for (const id of l.items) this.grantItem(p, id);
+      this.giveGold(p, l.gold, `宝箱金币 +${l.gold}`);
+      this.sendSync(p);
+      return;
+    }
+    // 神龛：回满并设置存档点
+    if (Math.hypot(SHRINE_POS.x - p.x, SHRINE_POS.y - p.y) <= 60) {
+      p.checkpoint = { x: SHRINE_POS.x, y: SHRINE_POS.y };
+      p.hp = p.stats.maxHp;
+      p.mp = p.stats.maxMp;
+      p.invulnUntil = Math.max(p.invulnUntil, now + 500);
+      this.savePlayer(p);
+      this.broadcast({ t: "fx", kind: "shrine", user: p.name, x: SHRINE_POS.x, y: SHRINE_POS.y });
+      this.toast(p.name, "在神龛休息：生命与法力已回满，存档点已更新。");
+      this.sendSync(p);
+    }
+  }
+
+  private tryEquip(p: P, msg: any, now: number) {
+    if (p.dead) return;
+    const slot = msg.slot as EquipSlot;
+    if (!["weapon", "armor", "trinket", "spell"].includes(slot)) return;
+    const uid = msg.uid === null || msg.uid === undefined || msg.uid === "" ? null : String(msg.uid);
+    let itemId: string | null = null;
+    if (uid) {
+      const inst = p.inventory.find((i) => i.uid === uid);
+      if (!inst) { this.toast(p.name, "背包里没有这件装备"); return; }
+      const def = ITEMS[inst.itemId];
+      if (!def || def.slot !== slot) { this.toast(p.name, "装备槽位不匹配"); return; }
+      if (this.isTradeLocked(p, uid)) { this.toast(p.name, "该物品正在交易中，无法更换"); return; }
+      itemId = inst.itemId;
+    }
+    const oldMaxHp = p.stats.maxHp, oldMaxMp = p.stats.maxMp;
+    const newEquipped: Equipment = { ...p.equipped };
+    if (uid) newEquipped[slot] = uid; else delete newEquipped[slot];
+    const newStats = deriveStats(p.inventory, newEquipped);
+    p.equipped = newEquipped;
+    p.stats = newStats;
+    p.hp = Math.min(newStats.maxHp, p.hp + Math.max(0, newStats.maxHp - oldMaxHp));
+    p.mp = Math.min(newStats.maxMp, p.mp + Math.max(0, newStats.maxMp - oldMaxMp));
+    this.savePlayer(p);
+    this.sendSync(p);
+    this.toast(p.name, `已装备：${itemId ? itemName(itemId) : "（空）"}`);
+    this.broadcast({ t: "fx", kind: "equip", user: p.name, x: p.x, y: p.y });
+  }
+
+  private handleChat(p: P, msg: any) {
+    let text = String(msg.text ?? "").trim();
+    if (!text) return;
+    if (text.length > MAX_CHAT) text = text.slice(0, MAX_CHAT);
+    if (text.startsWith("/w ")) {
+      const rest = text.slice(3).trim();
+      const sp = rest.indexOf(" ");
+      if (sp <= 0) { this.toast(p.name, "格式：/w 玩家名 内容"); return; }
+      const target = rest.slice(0, sp), body = rest.slice(sp + 1).trim();
+      if (!body) return;
+      if (!this.players.has(target) || target === p.name) { this.toast(p.name, "目标不在线"); return; }
+      this.sendTo(target, { t: "chat", from: p.name, to: target, text: body, private: true });
+      this.sendTo(p.name, { t: "chat", system: true, text: `你对 ${target} 说：${body}` });
+      return;
+    }
+    if (text.startsWith("/p ")) {
+      const body = text.slice(3).trim();
+      if (!body) return;
+      const party = p.partyId ? this.parties.get(p.partyId) : null;
+      if (!party) { this.toast(p.name, "你不在队伍中"); return; }
+      for (const m of party.members) if (this.players.has(m)) this.sendTo(m, { t: "chat", from: p.name, text: body, channel: "party" });
+      return;
+    }
+    this.broadcast({ t: "chat", from: p.name, text });
+  }
+
+  // 社交：仅返回在线玩家列表（好友不落库；组队/交易/决斗按钮按在线列表操作）
+  private handleSocial(p: P, msg: any, _now: number) {
+    if (String(msg.action || "") === "list") {
+      this.sendTo(p.name, { t: "online", players: [...this.players.keys()] });
+    }
+  }
+
+  // ---------- party ----------
+  private partyViewForPlayer(p: P) {
+    if (!p.partyId) return null;
+    const party = this.parties.get(p.partyId);
+    return party ? this.partyView(party) : null;
+  }
+
+  private partyView(party: Party) {
+    return {
+      id: party.id, leader: party.leader,
+      members: party.members.map((name) => {
+        const p = this.players.get(name);
+        return { name, hp: p ? Math.round(p.hp) : 0, maxHp: p ? p.stats.maxHp : 0, online: !!p, dead: p?.dead ?? true };
+      }),
+    };
+  }
+
+  private broadcastParty(party: Party | null, extraMember?: string) {
+    if (!party) return;
+    const view = this.partyView(party);
+    const names = new Set([...party.members, ...(extraMember ? [extraMember] : [])]);
+    for (const name of names) this.sendTo(name, { t: "party", party: name === extraMember && !party.members.includes(name) ? null : view });
+  }
+
+  private removeFromParty(p: P) {
+    const party = p.partyId ? this.parties.get(p.partyId) : null;
+    p.partyId = null;
+    this.sendTo(p.name, { t: "party", party: null });
+    if (!party) return;
+    party.members = party.members.filter((m) => m !== p.name);
+    if (party.members.length === 0) { this.parties.delete(party.id); return; }
+    if (party.leader === p.name) party.leader = party.members[0];
+    this.broadcastParty(party);
+  }
+
+  private handleParty(p: P, msg: any, now: number) {
+    const action = String(msg.action || "");
+    if (action === "invite") {
+      const target = this.players.get(String(msg.target || ""));
+      if (!target || target === p) { this.toast(p.name, "目标不在线"); return; }
+      if (target.partyId) { this.toast(p.name, "对方已有队伍"); return; }
+      if (p.partyId) {
+        const party = this.parties.get(p.partyId);
+        if (!party) { this.toast(p.name, "队伍状态异常"); return; }
+        if (party.members.length >= MAX_PARTY) { this.toast(p.name, "队伍已满（最多 4 人）"); return; }
+      }
+      this.partyInvites.set(target.name, { from: p.name, partyId: p.partyId || "", at: now });
+      this.sendTo(target.name, { t: "partyInvite", from: p.name });
+      this.toast(p.name, `已向 ${target.name} 发出组队邀请`);
+      return;
+    }
+    if (action === "accept") {
+      const inv = this.partyInvites.get(p.name);
+      if (!inv) { this.toast(p.name, "邀请已过期"); return; }
+      this.partyInvites.delete(p.name);
+      if (p.partyId) { this.toast(p.name, "你已有队伍"); return; }
+      const inviter = this.players.get(inv.from);
+      if (!inviter) { this.toast(p.name, "邀请者已离线"); return; }
+      let party = inviter.partyId ? this.parties.get(inviter.partyId) : null;
+      if (!party) {
+        party = { id: `p${this.seq++}`, leader: inviter.name, members: [inviter.name] };
+        this.parties.set(party.id, party);
+        inviter.partyId = party.id;
+      }
+      if (party.members.length >= MAX_PARTY) { this.toast(p.name, "队伍已满"); this.toast(inviter.name, `${p.name} 未能加入，队伍已满`); return; }
+      party.members.push(p.name);
+      p.partyId = party.id;
+      this.broadcastParty(party);
+      for (const m of party.members) this.toast(m, `${p.name} 加入了队伍`);
+      return;
+    }
+    if (action === "decline") {
+      const inv = this.partyInvites.get(p.name);
+      if (inv) {
+        this.partyInvites.delete(p.name);
+        this.toast(inv.from, `${p.name} 拒绝了组队邀请`);
+      }
+      return;
+    }
+    if (action === "leave") { this.removeFromParty(p); return; }
+  }
+
+  // ---------- trade ----------
+  private viewTrade(t: Trade, me: string) {
+    const iAmA = me === t.a;
+    const otherPlayer = this.players.get(iAmA ? t.b : t.a);
+    const theirUids = iAmA ? t.itemsB : t.itemsA;
+    const theirGoods = theirUids.map((uid) => {
+      const inst = otherPlayer?.inventory.find((i) => i.uid === uid);
+      return { itemId: inst?.itemId ?? "", name: inst ? itemName(inst.itemId) : "未知物品" };
+    });
+    return {
+      id: t.id, other: iAmA ? t.b : t.a,
+      myItems: iAmA ? t.itemsA : t.itemsB, theirItems: iAmA ? t.itemsB : t.itemsA,
+      theirGoods,
+      myGold: iAmA ? t.goldA : t.goldB, theirGold: iAmA ? t.goldB : t.goldA,
+      myConfirm: iAmA ? t.confirmA : t.confirmB, theirConfirm: iAmA ? t.confirmB : t.confirmA,
+    };
+  }
+
+  private sendTrade(t: Trade) {
+    this.sendTo(t.a, { t: "trade", trade: this.viewTrade(t, t.a) });
+    this.sendTo(t.b, { t: "trade", trade: this.viewTrade(t, t.b) });
+  }
+
+  private isTradeLocked(p: P, uid: string): boolean {
+    if (!p.tradeId) return false;
+    const tr = this.trades.get(p.tradeId);
+    if (!tr) return false;
+    return tr.itemsA.includes(uid) || tr.itemsB.includes(uid);
+  }
+
+  private cancelTrade(t: Trade, reason: string) {
+    this.trades.delete(t.id);
+    const a = this.players.get(t.a), b = this.players.get(t.b);
+    if (a && a.tradeId === t.id) { a.tradeId = null; this.toast(a.name, reason); this.sendTo(a.name, { t: "trade", trade: null, reason }); }
+    if (b && b.tradeId === t.id) { b.tradeId = null; this.toast(b.name, reason); this.sendTo(b.name, { t: "trade", trade: null, reason }); }
+  }
+
+  private updateTrades(now: number) {
+    for (const t of [...this.trades.values()]) {
+      const a = this.players.get(t.a), b = this.players.get(t.b);
+      if (!a || !b) { this.cancelTrade(t, "交易对方已离线，交易取消"); continue; }
+      if (a.dead || b.dead) { this.cancelTrade(t, "交易取消"); continue; }
+      if (Math.hypot(a.x - b.x, a.y - b.y) > 190) { this.cancelTrade(t, "距离太远，交易取消"); continue; }
+      const lost = [...t.itemsA].some((uid) => !a.inventory.some((i) => i.uid === uid)) || [...t.itemsB].some((uid) => !b.inventory.some((i) => i.uid === uid));
+      if (lost) this.cancelTrade(t, "交易物品发生变化，交易取消");
+    }
+  }
+
+  private handleTrade(p: P, msg: any, now: number) {
+    const action = String(msg.action || "");
+    if (action === "request") {
+      const target = this.players.get(String(msg.target || ""));
+      if (!target || target === p) { this.toast(p.name, "目标不在线"); return; }
+      if (p.tradeId || target.tradeId) { this.toast(p.name, "对方正在交易中"); return; }
+      if (Math.hypot(p.x - target.x, p.y - target.y) > 120) { this.toast(p.name, "需要靠近对方（同一屏幕）才能交易"); return; }
+      if (p.dead || target.dead) { this.toast(p.name, "目标状态无法交易"); return; }
+      this.tradeReqs.set(target.name, { from: p.name, at: now });
+      this.sendTo(target.name, { t: "tradeRequest", from: p.name });
+      this.toast(p.name, `已向 ${target.name} 发出交易请求`);
+      return;
+    }
+    if (action === "accept") {
+      const req = this.tradeReqs.get(p.name);
+      if (!req) { this.toast(p.name, "交易请求已过期"); return; }
+      this.tradeReqs.delete(p.name);
+      const from = this.players.get(req.from);
+      if (!from) { this.toast(p.name, "对方已离线"); return; }
+      if (p.tradeId || from.tradeId) { this.toast(p.name, "有人正在交易中"); return; }
+      if (Math.hypot(p.x - from.x, p.y - from.y) > 150 || p.dead || from.dead) { this.toast(p.name, "距离太远，无法交易"); return; }
+      const t: Trade = { id: `t${this.seq++}`, a: from.name, b: p.name, itemsA: [], itemsB: [], goldA: 0, goldB: 0, confirmA: false, confirmB: false };
+      this.trades.set(t.id, t);
+      from.tradeId = t.id; p.tradeId = t.id;
+      this.sendTrade(t);
+      return;
+    }
+    if (action === "decline") {
+      const req = this.tradeReqs.get(p.name);
+      if (req) {
+        this.tradeReqs.delete(p.name);
+        this.toast(req.from, `${p.name} 拒绝了交易请求`);
+      }
+      return;
+    }
+    const t = p.tradeId ? this.trades.get(p.tradeId) : null;
+    if (!t) return;
+    const side = p.name === t.a ? "A" : "B";
+    if (action === "offer") {
+      const rawItems = Array.isArray(msg.items) ? (msg.items as unknown[]).map((x) => String(x)) : [];
+      const items = [...new Set(rawItems)];
+      if (items.length > 10) { this.toast(p.name, "一次最多放入 10 件物品"); return; }
+      const gold = Math.floor(Number(msg.gold));
+      if (!Number.isFinite(gold) || gold < 0) { this.toast(p.name, "金币数量无效"); return; }
+      if (gold > Math.floor(p.gold)) { this.toast(p.name, "金币不足"); return; }
+      for (const uid of items) {
+        const inst = p.inventory.find((i) => i.uid === uid);
+        if (!inst) { this.toast(p.name, "物品不在背包中"); return; }
+        if (Object.values(p.equipped).includes(uid)) { this.toast(p.name, "请先卸下已装备的物品"); return; }
+      }
+      if (side === "A") { t.itemsA = items; t.goldA = gold; } else { t.itemsB = items; t.goldB = gold; }
+      t.confirmA = false; t.confirmB = false;
+      this.sendTrade(t);
+      return;
+    }
+    if (action === "confirm") {
+      if (side === "A") t.confirmA = true; else t.confirmB = true;
+      if (t.confirmA && t.confirmB) this.executeTrade(t);
+      else this.sendTrade(t);
+      return;
+    }
+    if (action === "cancel") { this.cancelTrade(t, `${p.name} 取消了交易`); return; }
+  }
+
+  private executeTrade(t: Trade) {
+    const a = this.players.get(t.a), b = this.players.get(t.b);
+    if (!a || !b) { this.cancelTrade(t, "交易失败：对方已离线"); return; }
+    if (a.dead || b.dead || Math.hypot(a.x - b.x, a.y - b.y) > 190) { this.cancelTrade(t, "交易失败：状态已变化"); return; }
+    if (t.goldA > Math.floor(a.gold) || t.goldB > Math.floor(b.gold)) { this.cancelTrade(t, "交易失败：金币不足"); return; }
+    for (const uid of t.itemsA) {
+      const inst = a.inventory.find((i) => i.uid === uid);
+      if (!inst || Object.values(a.equipped).includes(uid) || b.inventory.some((i) => i.uid === uid)) { this.cancelTrade(t, "交易失败：物品状态已变化"); return; }
+    }
+    for (const uid of t.itemsB) {
+      const inst = b.inventory.find((i) => i.uid === uid);
+      if (!inst || Object.values(b.equipped).includes(uid) || a.inventory.some((i) => i.uid === uid)) { this.cancelTrade(t, "交易失败：物品状态已变化"); return; }
+    }
+    const invA = a.inventory, invB = b.inventory;
+    const moveA = invA.filter((i) => t.itemsA.includes(i.uid));
+    const moveB = invB.filter((i) => t.itemsB.includes(i.uid));
+    a.inventory = invA.filter((i) => !t.itemsA.includes(i.uid)).concat(moveB);
+    b.inventory = invB.filter((i) => !t.itemsB.includes(i.uid)).concat(moveA);
+    a.gold = Math.floor(a.gold) - t.goldA + t.goldB;
+    b.gold = Math.floor(b.gold) - t.goldB + t.goldA;
+    a.tradeId = null; b.tradeId = null;
+    this.trades.delete(t.id);
+    this.savePlayer(a); this.savePlayer(b);
+    this.sendSync(a); this.sendSync(b);
+    for (const p of [a, b]) {
+      this.sendTo(p.name, { t: "trade", trade: null, reason: "交易完成" });
+      this.toast(p.name, "交易完成！");
+      this.broadcast({ t: "fx", kind: "tradeDone", x: p.x, y: p.y });
+    }
+  }
+
+  // ---------- auction ----------
+  private expireMarket(now: number): number {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec(`SELECT id, seller, uid, item_id FROM market WHERE expires_at <= ?`, now).toArray() as any[];
+    let changed = 0;
+    for (const r of rows) {
+      sql.exec(`DELETE FROM market WHERE id=?`, r.id);
+      const ok = this.withData(String(r.seller), (data) => {
+        if (!data.inventory.some((i) => i.uid === r.uid)) data.inventory.push({ uid: r.uid, itemId: r.item_id });
+      });
+      changed++;
+      const p = this.players.get(String(r.seller));
+      if (ok && p) this.sendSync(p);
+      if (p) this.toast(p.name, `拍卖物品「${itemName(r.item_id)}」已过期，已退回背包`);
+    }
+    return changed;
+  }
+
+  private marketList() {
+    const now = Date.now();
+    const rows = this.ctx.storage.sql.exec(`SELECT id, seller, item_id, price, expires_at FROM market WHERE expires_at > ? ORDER BY id DESC LIMIT 100`, now).toArray() as any[];
+    return rows.map((r) => ({ id: Number(r.id), seller: String(r.seller), itemId: String(r.item_id), price: Number(r.price), expiresAt: Number(r.expires_at) }));
+  }
+
+  private broadcastMarket() {
+    this.broadcast({ t: "marketList", listings: this.marketList() });
+  }
+
+  private handleMarket(p: P, msg: any, now: number) {
+    const action = String(msg.action || "");
+    const sql = this.ctx.storage.sql;
+    if (action === "list") { this.broadcastMarket(); return; }
+    if (action === "sell") {
+      const price = Math.floor(Number(msg.price));
+      if (!Number.isFinite(price) || price < 1 || price > 999999) { this.toast(p.name, "价格需在 1 到 999999 金币之间"); return; }
+      const uid = String(msg.uid || "");
+      const inst = p.inventory.find((i) => i.uid === uid);
+      if (!inst) { this.toast(p.name, "物品不在背包中"); return; }
+      if (Object.values(p.equipped).includes(uid)) { this.toast(p.name, "请先卸下要出售的装备"); return; }
+      if (this.isTradeLocked(p, uid)) { this.toast(p.name, "交易中的物品无法上架"); return; }
+      if (this.expireMarket(now) > 0) { /* 清理过期 */ }
+      p.inventory = p.inventory.filter((i) => i.uid !== uid);
+      sql.exec(`INSERT INTO market (seller, uid, item_id, price, expires_at, created_at) VALUES (?,?,?,?,?,?)`, p.name, uid, inst.itemId, price, now + 48 * 3600 * 1000, now);
+      this.savePlayer(p);
+      this.sendSync(p);
+      this.broadcastMarket();
+      this.toast(p.name, `已上架「${itemName(inst.itemId)}」，售价 ${price} 金币（成交后扣 5% 手续费，48 小时未售出自动退回）`);
+      return;
+    }
+    this.expireMarket(now);
+    if (action === "cancel") {
+      const id = Number(msg.id);
+      const rows = sql.exec(`SELECT id, seller, uid, item_id FROM market WHERE id=?`, id).toArray() as any[];
+      const r = rows[0];
+      if (!r || r.seller !== p.name) { this.toast(p.name, "找不到你的这件拍卖品"); this.broadcastMarket(); return; }
+      sql.exec(`DELETE FROM market WHERE id=?`, id);
+      if (!p.inventory.some((i) => i.uid === r.uid)) p.inventory.push({ uid: r.uid, itemId: r.item_id });
+      this.savePlayer(p);
+      this.sendSync(p);
+      this.broadcastMarket();
+      this.toast(p.name, `已下架并收回「${itemName(r.item_id)}」`);
+      return;
+    }
+    if (action === "buy") {
+      const id = Number(msg.id);
+      const rows = sql.exec(`SELECT id, seller, uid, item_id, price FROM market WHERE id=?`, id).toArray() as any[];
+      const r = rows[0];
+      if (!r) { this.toast(p.name, "拍卖品已被买走或下架"); this.broadcastMarket(); return; }
+      if (r.seller === p.name) { this.toast(p.name, "不能购买自己上架的物品"); return; }
+      if (p.gold < Number(r.price)) { this.toast(p.name, "金币不足"); return; }
+      sql.exec(`DELETE FROM market WHERE id=?`, id);
+      p.gold = Math.floor(p.gold) - Number(r.price);
+      p.inventory.push({ uid: r.uid, itemId: r.item_id });
+      const income = Math.floor(Number(r.price) * 0.95);
+      this.savePlayer(p);
+      this.withData(String(r.seller), (data) => { data.gold = Math.floor(data.gold) + income; });
+      this.sendSync(p);
+      const seller = this.players.get(String(r.seller));
+      if (seller) this.sendSync(seller);
+      this.toast(p.name, `以 ${r.price} 金币购得「${itemName(r.item_id)}」`);
+      if (seller) this.toast(seller.name, `你的「${itemName(r.item_id)}」以 ${r.price} 金币售出，到账 ${income} 金币`);
+      this.broadcastMarket();
+      return;
+    }
+  }
+
+  // ---------- duel / arena ----------
+  private cancelDuel(p: P, reason: string) {
+    const other = p.duelWith ? this.players.get(p.duelWith) : null;
+    if (other) other.duelWith = null;
+    p.duelWith = null;
+    this.broadcastToast(`决斗中止：${p.name} ${reason}`);
+  }
+
+  private handleDuel(p: P, msg: any, now: number) {
+    const action = String(msg.action || "");
+    if (action === "request") {
+      const target = this.players.get(String(msg.target || ""));
+      if (!target || target === p) { this.toast(p.name, "目标不在线"); return; }
+      if (p.dead || target.dead) { this.toast(p.name, "目标状态无法决斗"); return; }
+      if (p.duelWith || target.duelWith) { this.toast(p.name, "对方正在决斗中"); return; }
+      if (inVillage(p.x, p.y) || inVillage(target.x, target.y)) { this.toast(p.name, "安全区内不能发起决斗，请到村外"); return; }
+      this.duelInvites.set(target.name, { from: p.name, at: now });
+      this.sendTo(target.name, { t: "duelInvite", from: p.name });
+      this.toast(p.name, `已向 ${target.name} 发起决斗邀请`);
+      return;
+    }
+    if (action === "accept") {
+      const inv = this.duelInvites.get(p.name);
+      if (!inv) { this.toast(p.name, "决斗邀请已过期"); return; }
+      this.duelInvites.delete(p.name);
+      const from = this.players.get(inv.from);
+      if (!from) { this.toast(p.name, "对方已离线"); return; }
+      if (p.duelWith || from.duelWith) { this.toast(p.name, "有人正在决斗中"); return; }
+      if (p.dead || from.dead || inVillage(p.x, p.y) || inVillage(from.x, from.y)) { this.toast(p.name, "现在无法开始决斗"); return; }
+      p.duelWith = from.name; from.duelWith = p.name;
+      this.broadcastToast(`${from.name} 与 ${p.name} 开始决斗！死亡不会掉落装备。`);
+      this.broadcast({ t: "fx", kind: "duelStart", x: p.x, y: p.y });
+      return;
+    }
+    if (action === "decline") {
+      const inv = this.duelInvites.get(p.name);
+      if (inv) {
+        this.duelInvites.delete(p.name);
+        this.toast(inv.from, `${p.name} 拒绝了决斗邀请`);
+      }
+      return;
+    }
+  }
+}
+
+// 便于调试的导出
+export { ENEMY_DEFS };
