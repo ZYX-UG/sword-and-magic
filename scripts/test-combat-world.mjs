@@ -1,3 +1,4 @@
+import { SnapshotReceiver, NEED_FULL } from "../src/shared/snapshot-wire.ts";
 // No external endpoint: this test owns the entire temporary local world and accounts.
 import assert from "node:assert/strict";
 import { build } from "esbuild";
@@ -14,8 +15,16 @@ async function register(username){
  assert.equal(r.status,200);return {username,cookie:r.headers.get("set-cookie").split(";")[0],events:[]};
 }
 async function until(p,fn,ms=5000){for(const end=Date.now()+ms;Date.now()<end;){const m=p.events.find(fn);if(m)return m;await sleep(8)} throw Error("Missing: "+fn)}
-async function connect(p){p.events=[];p.ws=new WebSocket(base.replace("http:","ws:")+"/ws",{headers:{Cookie:p.cookie,Origin:base}});
- p.ws.on("message",raw=>p.events.push(JSON.parse(raw)));p.ws.on("error",()=>{});await until(p,m=>m.t==="s");}
+async function connect(p){p.events=[];const delta=process.argv.includes("--delta")&&p!==b, receiver=new SnapshotReceiver();p.ws=new WebSocket(base.replace("http:","ws:")+(delta?"/ws?snap=1":"/ws"),{headers:{Cookie:p.cookie,Origin:base}});
+ p.ws.on("message",raw=>{
+  const m=JSON.parse(raw);
+  if(m.t==="sd"){
+   p.sawDelta=true;
+   if(m.rows?.warnings===null || m.rows?.warnings?.drop?.length) p.sawWarningRemoval=true;
+  }
+  if(m.t==="s"||m.t==="sd"){const f=receiver.read(m);assert.notEqual(f,NEED_FULL);if(f)p.events.push(f);}
+  else p.events.push(m);
+ });p.ws.on("error",()=>{});await until(p,m=>m.t==="s");}
 const a=await register("LocalA"), b=await register("LocalB"), c=await register("LocalC");
 peers.push(a,b,c);
 const sql=await mf.unsafeGetDurableObjectStorage(name,"World",{name:"world"});
@@ -45,5 +54,6 @@ assert(live && live.hitAt===warn.hitAt && initial.now>warn.startAt+100 && initia
 const burst=await until(c,m=>m.kind==="telegraphBurst"&&m.id===warn.id);
 assert(burst.at>=live.hitAt&&burst.at-live.hitAt<200);
 await until(c,m=>m.t==="s"&&m.now>=burst.at&&!(m.warnings||[]).some(t=>t.id===warn.id));
+if (process.argv.includes("--delta")) assert(a.sawDelta && c.sawDelta && !b.sawDelta && c.sawWarningRemoval);
 console.log("PASS late join sees existing boss warning; remaining time",Math.round(live.hitAt-initial.now),"ms, not full",warn.dur,"ms; authoritative burst lateness",burst.at-live.hitAt,"ms; removal converged");
 } finally {for(const p of peers) p.ws?.terminate(); await mf.dispose();}

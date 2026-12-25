@@ -1,3 +1,4 @@
+from snapshot_probe import SnapshotProbe
 from playwright.async_api import async_playwright
 import argparse, asyncio, collections, json, os, time
 from urllib.parse import urlparse
@@ -29,9 +30,11 @@ async def main():
    user='qb'+str(ms())[-8:]+str(i)
    def ws(w):
     if urlparse(w.url).netloc!=u.netloc: raise RuntimeError('unexpected WebSocket host')
+    probe=SnapshotProbe()
     def receive(f):
      x=json.loads(f);t=x['t']; rx.append((ms(),t,len(f.encode())))
-     if t=='s':
+     x=probe.read(x)
+     if x:
       for me in x['players']:
        if me['name']==user:ps.append((me['x'],me['y']));times.append(x['now'])
     w.on('framesent',lambda f:sx.append((ms(),json.loads(f)['t'])));w.on('framereceived',receive)
@@ -61,7 +64,7 @@ async def main():
     attacks=ss.get('attack',0)
     if kind=='play' and (attacks<n or not all(k>1 for k in pos)): raise RuntimeError('game input was not observed')
     if any(c[4] for c in parties): raise RuntimeError('JavaScript error: '+str([c[4] for c in parties]))
-    print(json.dumps(dict(n=n,kind=kind,lo=lo,hi=hi,secs=secs,ws=dict(ss),out=len(rr),bytes=sum(k[2] for k in rr),snap=sum(1 for x,s,l in rr if s=='s'),p95snap=sorted(gaps)[int(len(gaps)*.95)] if gaps else None,distinctxy=pos,errors=[c[4] for c in parties],avgInputPerClientSec=round(ss.get('input',0)/secs/n,3),avgOutboundSnapshotsPerClientSec=round(sum(1 for x,s,l in rr if s=='s')/secs/n,3))),flush=True)
+    print(json.dumps(dict(n=n,kind=kind,lo=lo,hi=hi,secs=secs,ws=dict(ss),out=len(rr),bytes=sum(k[2] for k in rr),snap=sum(1 for x,s,l in rr if s in ('s','sd')),p95snap=sorted(gaps)[int(len(gaps)*.95)] if gaps else None,distinctxy=pos,errors=[c[4] for c in parties],avgInputPerClientSec=round(ss.get('input',0)/secs/n,3),avgOutboundSnapshotsPerClientSec=round(sum(1 for x,s,l in rr if s in ('s','sd'))/secs/n,3))),flush=True)
   for c,*_ in parties:await c.close()
   lo=ms();await asyncio.sleep(12);print(json.dumps(dict(n=0,kind='empty',lo=lo,hi=ms(),secs=12,ws={})),flush=True)
   await b.close()
