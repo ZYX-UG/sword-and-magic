@@ -32,7 +32,7 @@ let username: string | null = null;
 let socket: WebSocket | null = null;
 let connected = false;
 let reconnectTimer: any = null;
-let reconnectAttempts = 0;
+let reconnectAttempts = 0, signingOut = false;
 let currentModal: string | null = null;
 let snapshot: any = null;
 let inventory: ItemInstance[] = [];
@@ -166,7 +166,7 @@ function syncFlags(f: any) {
 interface LaunchUI {
   ready(): void;
   connectionFailed(): void;
-  signedOut(reason: string): void;
+  signedOut(reason: string, retryLogout?: () => void): void;
 }
 let launchUI: LaunchUI;
 let initialized = false, sceneReady = false, joining = false;
@@ -305,11 +305,20 @@ function bindUI() {
 
 // ---------- auth ----------
 async function logout() {
-  try { await fetch("/api/logout", { method: "POST" }); } catch { /* ignore */ }
-  location.reload();
+  if (signingOut) return;
+  signingOut = true; window.clearTimeout(reconnectTimer);
+  if (socket?.readyState === WebSocket.OPEN) socket.close(4004, "主动退出");
+  const ctl = new AbortController(), timeout = window.setTimeout(() => ctl.abort(), 12000);
+  try {
+    const r = await fetch("/api/logout", { method: "POST", signal: ctl.signal });
+    if (!r.ok || !(await r.json()).ok) throw Error("logout unconfirmed");
+    location.reload();
+  } catch {
+    showAuth("已离开此页面的游戏连接，账号登出尚未确认。请恢复网络后重试。", () => { void logout(); });
+  } finally { clearTimeout(timeout); signingOut = false; }
 }
 
-function showAuth(reason: string) {
+function showAuth(reason: string, retryLogout?: () => void) {
   joining = false;
   username = null;
   setFieldPanel(null);
@@ -323,7 +332,7 @@ function showAuth(reason: string) {
   $("chatLog").innerHTML = "";
   $("toasts").innerHTML = "";
   $("partyHud").innerHTML = "";
-  launchUI.signedOut(reason);
+  launchUI.signedOut(reason, retryLogout);
   refreshEnabled();
 }
 
@@ -359,7 +368,7 @@ function connect() {
     if (socket !== sock) return;
     connected = false; bridge.combatTiming = false;
     refreshEnabled();
-    if (!username) return;
+    if (!username || signingOut || event.code === 4004) return;
     if (event.code === 4003) { showAuth("登录已失效，请重新登录。"); return; }
     if (event.code === 4001) {
       showAuth("账号已在其他页面打开；如要接管，请重新登录。");
@@ -413,6 +422,7 @@ function onMessage(msg: any) {
   switch (msg.t) {
     case "welcome":
       supportsPractice = msg.practiceDuels === true;
+      trade = null; clearInvites();
       fieldParty.syncClock(msg.now);
       economyStream = msg.economyStream || "";
       reconnectAttempts = 0;
@@ -741,7 +751,7 @@ function renderParty() {
     fill.style.width = `${Math.max(0, Math.min(100, m.maxHp ? (m.hp / m.maxHp) * 100 : 0))}%`;
     bar.appendChild(fill);
     row.appendChild(bar);
-    if (m.dead) row.appendChild(el("span", "muted", "倒下"));
+    if (m.rejoinUntil || m.dead) row.appendChild(el("span", "muted", m.rejoinUntil ? "重连中" : "倒下"));
     wrap.appendChild(row);
   }
   box.appendChild(wrap);
@@ -960,7 +970,7 @@ function renderSocial() {
     for (const m of party.members) {
       const row = el("div", "player-row");
       row.appendChild(el("span", "pname", m.name));
-      row.appendChild(el("span", "muted", m.dead ? "倒下" : `${m.hp}/${m.maxHp}`));
+      row.appendChild(el("span", "muted", m.rejoinUntil ? "重连中（暂留队位）" : m.dead ? "倒下" : `${m.hp}/${m.maxHp}`));
       plist.appendChild(row);
     }
     partyCol.appendChild(plist);

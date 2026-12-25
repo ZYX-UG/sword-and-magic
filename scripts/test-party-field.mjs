@@ -59,6 +59,6 @@ try {
  tx(b,{t:'party',action:'invite',target:f.name});await until(f,m=>m.t==='partyInvite');tx(f,{t:'party',action:'accept'});await until(f,m=>m.t==='party'&&m.party?.members.length===5);assert(!f.ev.some(m=>m.t==='partyMark'));
  tx(d,{t:'party',action:'mark',kind:'gather',partyId:group.id});await until(f,m=>m.t==='partyMark'&&m.from===d.name);assert(!a.ev.some(m=>m.t==='partyMark'));
  tx(a,{t:'chat',text:'/p still-private',partyId:group.id});await until(a,m=>m.t==='toast'&&m.msg.includes('不在队伍'));assert(!b.ev.some(m=>m.text==='still-private'));
- b.ws.terminate();await until(f,m=>m.t==='party'&&m.party?.leader===c.name&&m.party.members.length===4);
+ b.ws.terminate();await until(f,m=>m.t==='party'&&m.party?.leader===c.name&&m.party.members.length===5&&m.party.members.some(it=>it.name===b.name&&!it.online&&it.rejoinUntil));
  pass('leader handoff, non-replayed old markers, former member isolation, disconnect updates membership');
 } finally {for(const p of peers)p.ws?.terminate();await mf.dispose();}
