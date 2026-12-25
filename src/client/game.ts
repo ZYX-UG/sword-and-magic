@@ -101,7 +101,7 @@ export class GameScene extends Phaser.Scene {
       stroke: "#000000", strokeThickness: 3, align: "center",
     }).setOrigin(0.5, 1).setDepth(5600).setVisible(false);
 
-    this.keys = this.input.keyboard!.addKeys("W,A,S,D,J,Q,E,SPACE") as any;
+    this.keys = this.input.keyboard!.addKeys("W,A,S,D,UP,DOWN,LEFT,RIGHT,J,Q,E,SPACE") as any;
     this.input.mouse?.disableContextMenu();
     this.input.on("pointerdown", (pointer: Phaser.Input.Pointer) => {
       if (!bridge.enabled || !this.local || this.local.data.dead) return;
@@ -541,7 +541,8 @@ export class GameScene extends Phaser.Scene {
     // 发送输入
     const k = this.keys;
     const keys = {
-      up: !!k.W?.isDown, down: !!k.S?.isDown, left: !!k.A?.isDown, right: !!k.D?.isDown,
+      up: !!k.W?.isDown || !!k.UP?.isDown, down: !!k.S?.isDown || !!k.DOWN?.isDown,
+      left: !!k.A?.isDown || !!k.LEFT?.isDown, right: !!k.D?.isDown || !!k.RIGHT?.isDown,
     };
     if (local) {
       if (bridge.enabled) {
