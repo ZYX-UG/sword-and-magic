@@ -1,6 +1,6 @@
 {
   "name": "sword-and-magic",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "剑与魔法：同屏实时动作像素 RPG，Cloudflare Workers + Durable Objects",
   "type": "module",
@@ -10,7 +10,10 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.worker.json",
     "deploy": "vite build && wrangler deploy",
     "admin": "node scripts/admin.mjs",
-    "test:smoke": "node scripts/smoke.mjs"
+    "test:smoke": "node scripts/smoke.mjs",
+    "test:world": "node scripts/test-world.mjs",
+    "bench:quota": "python3 scripts/bench-quota.py",
+    "test:world:long": "node scripts/test-world.mjs --extended"
   },
   "dependencies": {
     "phaser": "^3.90.0"

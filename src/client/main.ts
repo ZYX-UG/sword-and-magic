@@ -25,6 +25,7 @@ let username: string | null = null;
 let socket: WebSocket | null = null;
 let connected = false;
 let reconnectTimer: any = null;
+let reconnectAttempts = 0;
 let authMode: "login" | "register" = "login";
 let currentModal: string | null = null;
 let snapshot: any = null;
@@ -315,7 +316,7 @@ function showAuth() {
   connected = false;
   closeModal();
   clearInvites();
-  party = null; trade = null; snapshot = null; wasDead = false;
+  party = null; trade = null; bridge.snapshot = snapshot = null; wasDead = false;
   marketSales = []; arenaBoard = [];
   $("hud").classList.add("hidden");
   $("auth").classList.remove("hidden");
@@ -345,31 +346,47 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const sock = new WebSocket(`${proto}//${location.host}/ws`);
   socket = sock;
+  let heartbeat = 0, waitingForPong = false;
   sock.onopen = () => {
     if (socket !== sock) return;
     connected = true;
     refreshEnabled();
   };
   sock.onerror = () => { /* onclose 处理重连 */ };
-  sock.onclose = () => {
+  sock.onclose = (event) => {
+    window.clearInterval(heartbeat);
     if (socket !== sock) return;
     connected = false;
     refreshEnabled();
     if (!username) return;
+    if (event.code === 4001) {
+      showAuth();
+      toast("账号已在其他页面打开；如要接管，请重新登录。", "warn");
+      return;
+    }
     toast("与服务器断开连接，正在重连…", "warn");
     window.clearTimeout(reconnectTimer);
     reconnectTimer = window.setTimeout(async () => {
       if (!username) return;
       try {
         const r = await fetch("/api/me");
-        if (r.ok) connect(); else showAuth();
+        if (r.status === 401) showAuth(); else connect();
       } catch { connect(); }
-    }, 2500);
+    }, Math.min(30_000, 1800 * 2 ** Math.min(5, reconnectAttempts++)) + Math.random() * 700);
   };
   sock.onmessage = (ev) => {
     if (socket !== sock) return;
     let msg: any;
     try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.t === "pong") { waitingForPong = false; return; }
+    if (msg.t === "welcome" && msg.heartbeat && !heartbeat) {
+      heartbeat = window.setInterval(() => {
+        if (document.hidden || sock.readyState !== WebSocket.OPEN) { waitingForPong = false; return; }
+        if (waitingForPong) { sock.close(4000, "heartbeat timeout"); return; }
+        waitingForPong = true;
+        sock.send('{"t":"ping"}'); // exact auto-response pair; does not wake a parked world
+      }, 45_000);
+    }
     onMessage(msg);
   };
 }
@@ -377,6 +394,8 @@ function connect() {
 function onMessage(msg: any) {
   switch (msg.t) {
     case "welcome":
+      reconnectAttempts = 0;
+      bridge.scene?.resetInputSession();
       username = msg.you || msg.name;
       bridge.localName = username;
       bridge.scene?.setLocalName(username);
@@ -387,7 +406,9 @@ function onMessage(msg: any) {
       applySync(msg);
       break;
     case "s":
-      snapshot = msg;
+      // On a slow first paint welcome/snapshot can land before the Phaser scene
+      // exists. A parked village deliberately won't send an identical second one.
+      bridge.snapshot = snapshot = msg;
       if (msg.flags) syncFlags(msg.flags);
       bridge.scene?.applySnapshot(msg);
       updateDeathState();

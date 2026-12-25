@@ -76,7 +76,10 @@ with sync_playwright() as pw:
             assert len(intent) == 1, (act, intent)
             if act != "interact":
                 assert abs(abs(intent[0]["aim"]) - (0 if sign == 1 else 3.14159)) < 0.2, intent
-            assert any(m["t"] == "input" and m["keys"]["right" if sign == 1 else "left"] for m in tx[start:]), act
+            # The new protocol holds the direction until its edge/renewal: an extra
+            # duplicate movement packet during every action is no longer required.
+            assert next(m["keys"] for m in reversed(tx) if m["t"] == "input")["right" if sign == 1 else "left"], act
+            assert not any(m["t"] == "input" and not any(m["keys"].values()) for m in tx[start:]), act
             touch("touchCancel" if act == "interact" else "touchEnd")
             page.wait_for_timeout(320)
             assert not any(next(m["keys"] for m in reversed(tx) if m["t"] == "input").values())
