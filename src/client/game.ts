@@ -12,6 +12,7 @@ import { touchLayout } from "./touch";
 import { WalkPreview } from "./walk-preview";
 
 export interface GameBridge {
+  onSceneReady?: () => void;
   scene: GameScene | null;
   send: (msg: any) => void;
   localName: string | null;
@@ -291,6 +292,7 @@ export class GameScene extends Phaser.Scene {
     if (bridge.snapshot) this.applySnapshot(bridge.snapshot);
     if (this.local) cam.centerOn(this.local.sprite.x, this.local.sprite.y);
     else cam.centerOn(10.5 * TILE, 11.5 * TILE);
+    bridge.onSceneReady?.();
   }
 
   // ---------- world rendering ----------

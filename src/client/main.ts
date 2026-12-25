@@ -1,3 +1,4 @@
+import "./style.css";
 import Phaser from "phaser";
 import {
   ITEMS, SLOT_NAMES, EQUIP_SLOTS, deriveStats, itemName,
@@ -26,7 +27,6 @@ let socket: WebSocket | null = null;
 let connected = false;
 let reconnectTimer: any = null;
 let reconnectAttempts = 0;
-let authMode: "login" | "register" = "login";
 let currentModal: string | null = null;
 let snapshot: any = null;
 let inventory: ItemInstance[] = [];
@@ -132,7 +132,7 @@ function focusChat() {
 }
 function refreshEnabled() {
   const typing = document.activeElement === $("chatInput");
-  const enabled = !!username && connected && !isDead() && !currentModal && !typing && !fieldPanel;
+  const enabled = !!username && connected && !joining && !isDead() && !currentModal && !typing && !fieldPanel;
   if (bridge.enabled && !enabled) resetThumbs();
   bridge.enabled = enabled;
 }
@@ -151,6 +151,33 @@ function syncFlags(f: any) {
   if (bridge.scene) bridge.scene.applyFlags(flags);
 }
 
+// The small entry owns account state and the visible launch/retry card.
+interface LaunchUI {
+  ready(): void;
+  connectionFailed(): void;
+  signedOut(reason: string): void;
+}
+let launchUI: LaunchUI;
+let initialized = false, sceneReady = false, joining = false;
+export function startGame(name: string, ui: LaunchUI) {
+  launchUI = ui;
+  joining = true;
+  if (!initialized) {
+    bridge.onSceneReady = () => { sceneReady = true; finishJoin(); };
+    boot();
+    initialized = true;
+  }
+  enterWorld(name);
+}
+function finishJoin() {
+  if (!joining || !sceneReady || !localPlayer()) return;
+  joining = false;
+  $("auth").classList.add("hidden");
+  $("hud").classList.remove("hidden");
+  launchUI.ready();
+  refreshEnabled();
+}
+
 // ---------- boot ----------
 function boot() {
   bridge.send = (msg: any) => { send(msg); };
@@ -164,7 +191,6 @@ function boot() {
   window.addEventListener("pointerdown", () => sfx.unlock(), { once: true });
   window.addEventListener("keydown", () => sfx.unlock(), { once: true });
 
-  fetch("/api/health").then((r) => r.json() as Promise<any>).then((j: any) => { $("version").textContent = j.version || "?"; }).catch(() => { $("version").textContent = "?"; });
 
   new Phaser.Game({
     type: Phaser.AUTO,
@@ -182,17 +208,10 @@ function boot() {
   window.setInterval(updateCooldowns, 60);
   window.setInterval(updateChatClock, 60 * 1000);
 
-  fetch("/api/me").then(async (r) => {
-    if (!r.ok) return;
-    const j: any = await r.json();
-    if (j.ok && j.username) enterWorld(j.username);
-  }).catch(() => {});
+
 }
 
 function bindUI() {
-  $("tabLogin").addEventListener("click", () => switchAuth("login"));
-  $("tabRegister").addEventListener("click", () => switchAuth("register"));
-  $("authForm").addEventListener("submit", submitAuth);
   document.querySelectorAll<HTMLElement>("[data-open]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const kind = btn.dataset.open!;
@@ -270,48 +289,13 @@ function bindUI() {
 }
 
 // ---------- auth ----------
-function switchAuth(mode: "login" | "register") {
-  authMode = mode;
-  $("tabLogin").classList.toggle("active", mode === "login");
-  $("tabRegister").classList.toggle("active", mode === "register");
-  $("authSubmit").textContent = mode === "login" ? "进入世界" : "创建账号";
-  $("authPass").setAttribute("autocomplete", mode === "login" ? "current-password" : "new-password");
-  $("authError").textContent = "";
-}
-
-async function submitAuth(ev: Event) {
-  ev.preventDefault();
-  const err = $("authError");
-  err.textContent = "";
-  const u = ($("authUser") as HTMLInputElement).value.trim();
-  const p = ($("authPass") as HTMLInputElement).value;
-  if (!/^[A-Za-z0-9_\u4e00-\u9fff]{2,16}$/.test(u)) { err.textContent = "用户名需为 2-16 位中文、字母、数字或下划线"; return; }
-  if (p.length < 6) { err.textContent = "密码至少 6 位"; return; }
-  const btn = $("authSubmit") as HTMLButtonElement;
-  btn.disabled = true;
-  try {
-    const r = await fetch(`/api/${authMode}`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ username: u, password: p }),
-    });
-    const j: any = await r.json().catch(() => ({}));
-    if (!r.ok) { err.textContent = j.error || "请求失败"; return; }
-    ($("authPass") as HTMLInputElement).value = "";
-    sfx.unlock();
-    enterWorld(j.username || u);
-  } catch {
-    err.textContent = "网络错误，请稍后再试";
-  } finally {
-    btn.disabled = false;
-  }
-}
-
 async function logout() {
   try { await fetch("/api/logout", { method: "POST" }); } catch { /* ignore */ }
   location.reload();
 }
 
-function showAuth() {
+function showAuth(reason: string) {
+  joining = false;
   username = null;
   setFieldPanel(null);
   connected = false;
@@ -324,6 +308,7 @@ function showAuth() {
   $("chatLog").innerHTML = "";
   $("toasts").innerHTML = "";
   $("partyHud").innerHTML = "";
+  launchUI.signedOut(reason);
   refreshEnabled();
 }
 
@@ -331,8 +316,6 @@ function enterWorld(name: string) {
   username = name;
   bridge.localName = name;
   bridge.scene?.setLocalName(name);
-  $("auth").classList.add("hidden");
-  $("hud").classList.remove("hidden");
   // 登录表单隐藏后仍可能持有焦点，浏览器会把键盘事件送给输入框而不是游戏
   const active = document.activeElement as HTMLElement | null;
   if (active && active !== document.body) active.blur();
@@ -361,17 +344,17 @@ function connect() {
     refreshEnabled();
     if (!username) return;
     if (event.code === 4001) {
-      showAuth();
-      toast("账号已在其他页面打开；如要接管，请重新登录。", "warn");
+      showAuth("账号已在其他页面打开；如要接管，请重新登录。");
       return;
     }
+    if (joining) { launchUI.connectionFailed(); return; }
     toast("与服务器断开连接，正在重连…", "warn");
     window.clearTimeout(reconnectTimer);
     reconnectTimer = window.setTimeout(async () => {
       if (!username) return;
       try {
         const r = await fetch("/api/me");
-        if (r.status === 401) showAuth(); else connect();
+        if (r.status === 401) showAuth("登录已过期，请重新登录。"); else connect();
       } catch { connect(); }
     }, Math.min(30_000, 1800 * 2 ** Math.min(5, reconnectAttempts++)) + Math.random() * 700);
   };
@@ -412,6 +395,7 @@ function onMessage(msg: any) {
       bridge.snapshot = snapshot = msg;
       if (msg.flags) syncFlags(msg.flags);
       bridge.scene?.applySnapshot(msg);
+      finishJoin();
       updateDeathState();
       updateHud();
       break;
@@ -1211,5 +1195,3 @@ function renderHelp() {
     </ul>
   </div>`;
 }
-
-document.addEventListener("DOMContentLoaded", boot);

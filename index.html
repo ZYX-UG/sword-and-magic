@@ -5,7 +5,72 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>剑与魔法：边境</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23111'/%3E%3Cpath d='M3 13l8-8 2 2-8 8z' fill='%23ffd166'/%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="/src/client/style.css" />
+    <!-- Critical shell is intentionally part of the HTML; game CSS loads with the game. -->
+    <style>
+:root {
+  --panel: rgba(13, 19, 28, 0.88);
+  --line: #2e3b4d;
+  --gold: #ffd166;
+  --text: #e8eef7;
+  --muted: #8b9bb0;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0c1118; color: var(--text); font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif; }
+button, input, select { font-family: inherit; }
+.hidden { display: none !important; }
+/* ---------- 按钮 ---------- */
+.btn { font: inherit; font-size: 13px; padding: 8px 14px; color: var(--text); background: #1a2534; border: 1px solid #3a4f6b; border-radius: 5px; cursor: pointer; transition: background 0.12s, border-color 0.12s; line-height: 1.2; }
+.btn:hover:not(:disabled) { background: #25354a; border-color: #56749a; }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn.small { padding: 4px 9px; font-size: 12px; }
+.btn.primary { background: linear-gradient(#e9b44c, #c98a2a); border-color: #f0c877; color: #1b1405; font-weight: 700; }
+.btn.primary:hover:not(:disabled) { background: #f0bd5c; }
+.btn.danger { background: #4a1f24; border-color: #8b3a42; color: #ffd9d9; }
+.btn.danger:hover:not(:disabled) { background: #5f262d; }
+
+/* ---------- 登录 ---------- */
+#auth { position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 50% 30%, #1a2a3f, #070b11 70%); }
+.auth-card { width: min(380px, 92vw); background: rgba(13, 19, 28, 0.94); border: 1px solid #33465f; border-radius: 10px; padding: 28px 30px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55); }
+.auth-card h1 { margin: 0 0 6px; text-align: center; font-size: 30px; letter-spacing: 4px; color: #ffe2a0; font-weight: 700; }
+.auth-card h1 span { color: #8fd0ff; font-size: 18px; letter-spacing: 2px; margin-left: 8px; }
+.tagline { text-align: center; color: #93a6bf; font-size: 12px; margin: 0 0 18px; }
+.tabs { display: flex; margin-bottom: 16px; border-bottom: 1px solid #2c3b4f; }
+.tab { flex: 1; background: none; border: none; color: #8fa1b8; padding: 9px 0; font-size: 15px; cursor: pointer; border-bottom: 2px solid transparent; }
+.tab.active { color: var(--gold); border-bottom-color: var(--gold); }
+#authForm label { display: block; font-size: 12px; color: #a9b8cc; margin-bottom: 12px; }
+#authForm input { width: 100%; margin-top: 5px; background: #0b121c; border: 1px solid #2f4057; color: #eef4ff; padding: 9px 10px; border-radius: 5px; font-size: 14px; outline: none; }
+#authForm input:focus { border-color: var(--gold); }
+#authError { color: #ff8b8b; font-size: 12px; min-height: 18px; margin-bottom: 8px; line-height: 1.4; }
+#authSubmit { width: 100%; padding: 11px; font-size: 15px; }
+.foot { text-align: center; color: #6f8199; font-size: 11px; margin: 14px 0 0; }
+
+
+[hidden] { display: none !important; }
+#app { position: fixed; inset: 0; overflow: hidden; }
+#auth { overflow: auto; padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+.auth-card { margin: auto; flex: none; max-width: 100%; }
+#authFields { margin: 0; padding: 0; border: 0; min-width: 0; }
+#authFields:disabled .tab { cursor: default; }
+#bootStatus, #entryFallback, .no-script { font-size: 14px; line-height: 1.55; color: #c6d5ea; }
+#bootStatus:empty { display: none; }
+#entryFallback a, .no-script a { color: #ffd166; }
+.entry-failed, html.entry-stalled .entry-loading { display: none; }
+html.entry-stalled .entry-failed { display: inline; }
+@media (pointer: coarse) { #authForm input { font-size: 16px; } }
+    </style>
+    <script>
+      // Independent of the entry module (which itself may fail to download).
+      (() => {
+        const stalled = () => {
+          if (!document.documentElement.dataset.entryReady) document.documentElement.classList.add("entry-stalled");
+        };
+        window.addEventListener("error", e => {
+          if (e.target instanceof HTMLScriptElement && e.target.type === "module") stalled();
+        }, true);
+        window.setTimeout(stalled, 10000);
+      })();
+    </script>
   </head>
   <body>
     <div id="app">
@@ -83,6 +148,7 @@
         <div class="auth-card">
           <h1>剑与魔法<span>边境</span></h1>
           <p class="tagline">像素 · 实时动作 · 装备构筑 · 同一片大世界</p>
+          <fieldset id="authFields" disabled aria-label="账号验证">
           <div class="tabs">
             <button id="tabLogin" class="tab active">登录</button>
             <button id="tabRegister" class="tab">注册</button>
@@ -90,9 +156,14 @@
           <form id="authForm">
             <label>用户名<input id="authUser" maxlength="16" autocomplete="username" placeholder="2-16 位，中文/字母/数字/下划线" /></label>
             <label>密码<input id="authPass" type="password" maxlength="72" autocomplete="current-password" placeholder="至少 6 位" /></label>
-            <div id="authError"></div>
+            <div id="authError" role="alert"></div>
             <button type="submit" class="btn primary" id="authSubmit">进入世界</button>
           </form>
+          </fieldset>
+          <p id="entryFallback" role="status"><span class="entry-loading">正在准备登录界面。</span><span class="entry-failed">登录组件未能及时加载。</span>若一直停在这里，请<a href="">重新加载页面</a>。</p>
+          <noscript><style>#entryFallback, #authFields { display:none }</style><p class="no-script">此游戏需要 JavaScript。请在浏览器中启用，再<a href="">重新加载页面</a>。</p></noscript>
+          <p id="bootStatus" role="status" aria-live="polite"></p>
+          <button type="button" class="btn" id="bootRetry" hidden>重试</button>
           <p class="foot">忘记密码请联系管理员重置。v<span id="version"></span></p>
         </div>
       </div>
@@ -104,6 +175,6 @@
         </div>
       </div>
     </div>
-    <script type="module" src="/src/client/main.ts"></script>
+    <script type="module" src="/src/client/entry.ts"></script>
   </body>
 </html>
