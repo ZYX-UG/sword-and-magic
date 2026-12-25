@@ -1,3 +1,5 @@
+import { sequenced, type EconomyOp } from "../shared/economy-command";
+import { lane, MessageBudget } from "./socket-policy";
 import { DurableObject } from "cloudflare:workers";
 import { neutral, mask, TICK_MS, MOVE_LEASE_MS, STILL_MS, SAVE_MS, WATCHDOG_MS } from "../shared/cadence";
 import {
@@ -47,6 +49,7 @@ interface PlayerData {
   waygates: string[];
   bounty?: BountyState;
   firstFireball?: boolean; // private, personal onboarding milestone
+  economyMark?: EconomyOp;
   arenaRating: number;
   arenaWins: number;
   arenaLosses: number;
@@ -213,6 +216,7 @@ interface Party {
 }
 
 interface Trade {
+  revision: number;
   id: string;
   a: string;
   b: string;
@@ -224,6 +228,16 @@ interface Trade {
   confirmB: boolean;
 }
 
+interface SocketInfo { username: string; tokenHash: string; expiresAt: number; stream: string; aim?: number }
+interface KillCredit {
+  name: string; gold: number; items: ItemInstance[]; firstBoss?: string; bountyIndex?: number;
+}
+interface KillPlan {
+  enemy: string; credits: KillCredit[]; notices: RewardNotice[]; worldNotices: string[];
+}
+type PendingKill = { plan: KillPlan; journaled: boolean; retryAt: number };
+type RewardNotice = [name: string, message: string];
+interface Drafts { edit(p: P): P; account(name: string): PlayerData }
 const SESSION_MS = 7 * 24 * 3600 * 1000;
 const MAX_PARTY = 5;
 const PARTY_MARK_TTL_MS = 12_000;
@@ -238,12 +252,15 @@ function errMsg(e: unknown) {
 export class World extends DurableObject {
   private players = new Map<string, P>();
   private enemies: Enemy[] = [];
+  private pendingKills = new Map<string, PendingKill>();
   private projectiles: Projectile[] = [];
   private flags: WorldFlags = defaultFlags();
   private timer: ReturnType<typeof setInterval> | null = null;
   private quietSince = 0;
   private lastStep = 0;
   private lastSnapshot = "";
+  private sockets = new WeakMap<WebSocket, SocketInfo>();
+  private budgets = new WeakMap<P, MessageBudget>();
   private saved = new WeakMap<P, string>();
   private lastSaveSweep = 0;
   private lastMarketSweep = 0;
@@ -283,14 +300,26 @@ export class World extends DurableObject {
       console.error("load flags failed", errMsg(e));
     }
     this.initEnemies();
+    // Prefix uses the existing meta PK. Healthy worlds have no journal rows.
+    for (const row of sql.exec<{ value: string }>("SELECT value FROM meta WHERE key GLOB 'pendingKill:*'")) {
+      const plan = JSON.parse(row.value) as KillPlan;
+      this.pendingKills.set(plan.enemy, { plan, journaled: true, retryAt: 0 });
+      const e = this.enemies.find(e => e.id === plan.enemy);
+      if (e) e.hp = 1;
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"t":"ping"}', '{"t":"pong"}'));
     // A hibernated socket is not a new login. Restore every peer, not just the sender.
     for (const ws of ctx.getWebSockets()) {
       if (ws.readyState !== WebSocket.OPEN) continue;
-      const a = ws.deserializeAttachment() as { username?: string; aim?: number } | null;
-      if (!a?.username) continue;
+      const a = this.authorized(ws);
+      if (!a) continue;
       const p = this.getPlayer(a.username);
-      if (p && Number.isFinite(a.aim)) p.aim = a.aim!;
+      if (p && Number.isFinite(a.aim)) p.aim = this.normAngle(a.aim!);
+    }
+    if (this.pendingKills.size) {
+      const now = Date.now();
+      this.retryKillCredits(now);
+      if (this.pendingKills.size) ctx.waitUntil(this.armKillRetry(now).catch(e => console.error("reward retry alarm failed", errMsg(e))));
     }
   }
 
@@ -299,9 +328,10 @@ export class World extends DurableObject {
     const sql = this.ctx.storage.sql;
     const exists = sql.exec(`SELECT username FROM users WHERE username=?`, username).toArray();
     if (exists.length) return false;
-    sql.exec(`INSERT INTO users (username, salt, hash, created_at) VALUES (?,?,?,?)`, username, salt, hash, Date.now());
-    const data = this.starterData();
-    sql.exec(`INSERT OR REPLACE INTO players (username, data) VALUES (?,?)`, username, JSON.stringify(data));
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(`INSERT INTO users (username, salt, hash, created_at) VALUES (?,?,?,?)`, username, salt, hash, Date.now());
+      sql.exec(`INSERT INTO players (username, data) VALUES (?,?)`, username, JSON.stringify(this.starterData()));
+    });
     return true;
   }
 
@@ -315,23 +345,28 @@ export class World extends DurableObject {
     const sql = this.ctx.storage.sql;
     const rows = sql.exec(`SELECT username FROM users WHERE username=?`, username).toArray();
     if (!rows.length) return false;
-    sql.exec(`UPDATE users SET salt=?, hash=? WHERE username=?`, salt, hash, username);
-    sql.exec(`DELETE FROM sessions WHERE username=?`, username);
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(`UPDATE users SET salt=?, hash=? WHERE username=?`, salt, hash, username);
+      sql.exec(`DELETE FROM sessions WHERE username=?`, username);
+    });
+    this.closeWhere(a => a.username === username);
     return true;
   }
 
-  async createSession(tokenHash: string, username: string, ttlMs = SESSION_MS): Promise<void> {
+  async createSession(tokenHash: string, username: string, ttlMs = SESSION_MS, verifiedHash?: string): Promise<boolean> {
     const now = Date.now();
     const sql = this.ctx.storage.sql;
+    if (!verifiedHash || !sql.exec("SELECT 1 FROM users WHERE username=? AND hash=?", username, verifiedHash).toArray().length) return false;
     sql.exec(`DELETE FROM sessions WHERE expires_at < ?`, now);
     sql.exec(`INSERT OR REPLACE INTO sessions (token_hash, username, expires_at) VALUES (?,?,?)`, tokenHash, username, now + ttlMs);
+    return true;
   }
 
   async getSession(tokenHash: string): Promise<{ username: string } | null> {
     const sql = this.ctx.storage.sql;
     const rows = sql.exec(`SELECT username, expires_at FROM sessions WHERE token_hash=?`, tokenHash).toArray() as any[];
     if (!rows.length) return null;
-    if (Number(rows[0].expires_at) < Date.now()) {
+    if (Number(rows[0].expires_at) <= Date.now()) {
       sql.exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash);
       return null;
     }
@@ -340,6 +375,27 @@ export class World extends DurableObject {
 
   async deleteSession(tokenHash: string): Promise<void> {
     this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash);
+    this.closeWhere(a => a.tokenHash === tokenHash);
+  }
+
+  private authorized(ws: WebSocket, now = Date.now()): SocketInfo | undefined {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const a = this.sockets.get(ws) ?? ws.deserializeAttachment() as SocketInfo | null;
+    if (!a?.tokenHash || !a.stream || !Number.isFinite(a.expiresAt)) {
+      // Legacy attachment: ordinary reconnect reuses the existing cookie.
+      try { ws.close(4000, "reconnect to refresh session"); } catch {}
+      return;
+    }
+    if (a.expiresAt <= now) { try { ws.close(4003, "session expired"); } catch {} return; }
+    this.sockets.set(ws, a);
+    return a;
+  }
+
+  private closeWhere(matches: (a: SocketInfo) => boolean) {
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = this.authorized(ws);
+      if (a && matches(a)) { try { ws.close(4003, "session ended"); } catch {} }
+    }
   }
 
   private starterData(): PlayerData {
@@ -359,8 +415,12 @@ export class World extends DurableObject {
     if (url.pathname !== "/ws") return new Response("not found", { status: 404 });
     const upgrade = request.headers.get("Upgrade");
     if (!upgrade || upgrade.toLowerCase() !== "websocket") return new Response("expected websocket", { status: 426 });
-    const name = request.headers.get("x-user") || "";
-    if (!name) return new Response("unauthorized", { status: 401 });
+    const tokenHash = request.headers.get("x-session-hash") || "";
+    const [row] = this.ctx.storage.sql.exec<{ username: string; expires_at: number }>(
+      "SELECT username, expires_at FROM sessions WHERE token_hash=?", tokenHash).toArray();
+    if (!row || row.expires_at <= Date.now()) return new Response("unauthorized", { status: 401 });
+    const name = row.username;
+    const info: SocketInfo = { username: name, expiresAt: row.expires_at, tokenHash, stream: crypto.randomUUID() };
 
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -373,7 +433,7 @@ export class World extends DurableObject {
       }
     }
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ username: name });
+    server.serializeAttachment(info); this.sockets.set(server, info);
 
     let p: P | null = null;
     try {
@@ -388,7 +448,7 @@ export class World extends DurableObject {
     p.keys = neutral(); p.inputUntil = 0; p.moveQ = p.moveAt = undefined;
     const flags = this.flags;
     this.sendRaw(server, {
-      t: "welcome", heartbeat: true, you: name, now: Date.now(), flags, opened: p.opened,
+      t: "welcome", heartbeat: true, economyStream: info.stream, you: name, now: Date.now(), flags, opened: p.opened,
       inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
       stats: p.stats, checkpoint: p.checkpoint, bossKills: p.bossKills,
       bossClears: p.bossClears, waygates: p.waygates,
@@ -427,7 +487,7 @@ export class World extends DurableObject {
   // Only park a fully reconstructible, settled village. A stationary player in
   // PvE/PvP is still a live target. Never hibernate transient party/trade/combat.
   private canPark(now: number) {
-    if (this.projectiles.length || this.telegraphs.length || this.parties.size || this.trades.size ||
+    if (this.pendingKills.size || this.projectiles.length || this.telegraphs.length || this.parties.size || this.trades.size ||
         this.partyInvites.size || this.tradeReqs.size || this.duelInvites.size) return false;
     for (const p of this.players.values()) {
       if (!inVillage(p.x, p.y) || mask(p.keys) || p.dead || p.duelWith || p.partyId || p.tradeId ||
@@ -444,9 +504,9 @@ export class World extends DurableObject {
     for (const p of this.players.values()) if (!this.savePlayer(p)) return;
     for (const ws of this.ctx.getWebSockets()) {
       if (ws.readyState !== WebSocket.OPEN) continue;
-      const a = ws.deserializeAttachment() as { username?: string; aim?: number } | null;
-      const p = a?.username && this.players.get(a.username);
-      if (p && p.aim !== (a.aim ?? 0)) ws.serializeAttachment({ username: p.name, aim: p.aim });
+      const a = this.authorized(ws, now);
+      const p = a && this.players.get(a.username);
+      if (a && p && p.aim !== (a.aim ?? 0)) { a.aim = p.aim; ws.serializeAttachment(a); }
     }
     // Their normal return-home threshold is 6px. All loot credit/cooldowns have
     // expired and every player is in the village. Publish the final resting pose.
@@ -462,8 +522,12 @@ export class World extends DurableObject {
   }
 
   async alarm(): Promise<void> {
-    if (!this.players.size) return; // at most one trailing wake after the last disconnect
     const now = Date.now();
+    if (!this.players.size) {
+      if (this.pendingKills.size) this.retryKillCredits(now);
+      if (this.pendingKills.size) await this.ctx.storage.setAlarm(now + WATCHDOG_MS);
+      return; // no permanent alarm in an empty healthy world
+    }
     this.maintenance(now, true);
     if (this.timer !== null || !this.canPark(now)) {
       // Also replaces a stale callback after a delayed/interrupted runtime event.
@@ -474,14 +538,14 @@ export class World extends DurableObject {
       // market expiry; session validity is always checked on use, never by timer.
       const [{ due }] = this.ctx.storage.sql.exec<{ due: number | null }>(
         "SELECT MIN(expires_at) AS due FROM market").toArray();
-      if (due !== null) await this.ctx.storage.setAlarm(Math.max(now + TICK_MS, due));
+      if (due !== null) await this.ctx.storage.setAlarm(due <= now ? now + WATCHDOG_MS : due);
     }
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
       if (ws.readyState !== WebSocket.OPEN || typeof message !== "string" || message.length > 16384) return;
-      const att = ws.deserializeAttachment?.() as { username?: string } | null;
+      const att = this.authorized(ws);
       const name = att?.username;
       if (!name) return;
       const p = this.getPlayer(name);
@@ -490,9 +554,30 @@ export class World extends DurableObject {
       try { msg = JSON.parse(message); } catch { return; }
       if (!msg || typeof msg.t !== "string") return;
       const now = Date.now();
+      if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) msg.aim = this.normAngle(msg.aim);
       // Old tabs may repeat a neutral input 10x/s; do not wake a settled world for it.
       if (msg.t === "input" && !mask(p.keys) && !msg.keys?.up && !msg.keys?.down &&
           !msg.keys?.left && !msg.keys?.right && (!Number.isFinite(msg.aim) || msg.aim === p.aim)) return;
+      const category = lane(msg.t, msg.action);
+      if (!category || !att) return;
+      // Always accept the first real stop, even after an excessive movement burst.
+      if (!(category === "input" && mask(p.keys) && !msg.keys?.up && !msg.keys?.down && !msg.keys?.left && !msg.keys?.right)) {
+        let budget = this.budgets.get(p);
+        if (!budget) { budget = new MessageBudget(); this.budgets.set(p, budget); }
+        const decision = budget.take(category, now);
+        if (decision !== "ok") {
+          if (decision === "warn") this.toast(name, "操作较频繁，请稍后再试");
+          return;
+        }
+      }
+      if (sequenced(msg.t, msg.action) && msg.op !== undefined) {
+        const op = msg.op;
+        if (!op || op.stream !== att.stream || !Number.isSafeInteger(op.seq) || op.seq < 1 ||
+            (p.economyMark?.stream === op.stream && p.economyMark!.seq >= op.seq)) {
+          this.sendSync(p); return; // no replay across a reconnect, even with a lost acknowledgment
+        }
+        msg.op = { stream: att.stream, seq: op.seq };
+      }
       this.handleMessage(p, msg, now);
       await this.wakeClock(now);
     } catch (e) {
@@ -548,7 +633,7 @@ export class World extends DurableObject {
     const text = JSON.stringify(obj);
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        const att = ws.deserializeAttachment?.() as { username?: string } | null;
+        const att = this.authorized(ws);
         if (att?.username) ws.send(text);
       } catch { /* ignore */ }
     }
@@ -558,7 +643,7 @@ export class World extends DurableObject {
     const text = JSON.stringify(obj);
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        const att = ws.deserializeAttachment?.() as { username?: string } | null;
+        const att = this.authorized(ws);
         if (att?.username === name) ws.send(text);
       } catch { /* ignore */ }
     }
@@ -575,7 +660,7 @@ export class World extends DurableObject {
   private broadcastOnline() {
     const names: string[] = [];
     for (const ws of this.ctx.getWebSockets()) {
-      const att = ws.deserializeAttachment?.() as { username?: string } | null;
+      const att = this.authorized(ws);
       if (att?.username && !names.includes(att.username)) names.push(att.username);
     }
     this.broadcast({ t: "online", players: names });
@@ -647,18 +732,27 @@ export class World extends DurableObject {
     return p;
   }
 
-  private savePlayer(p: P) {
-    try {
-      const data = JSON.stringify({
+  private playerJSON(p: P) {
+    return JSON.stringify({
         x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
         inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
         opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
         bossClears: p.bossClears, waygates: p.waygates, bounty: p.bounty,
-        firstFireball: !!p.firstFireball,
+        firstFireball: !!p.firstFireball, economyMark: p.economyMark,
         arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
-      } satisfies PlayerData);
+    } satisfies PlayerData);
+  }
+
+  private writePlayer(name: string, data: string) {
+    if (this.ctx.storage.sql.exec("UPDATE players SET data=? WHERE username=?", data, name).rowsWritten !== 1)
+      throw new Error("player row missing");
+  }
+
+  private savePlayer(p: P) {
+    try {
+      const data = this.playerJSON(p);
       if (data !== this.saved.get(p)) {
-        this.ctx.storage.sql.exec(`UPDATE players SET data=? WHERE username=?`, data, p.name);
+        this.writePlayer(p.name, data);
         this.saved.set(p, data);
       }
       return true;
@@ -668,22 +762,46 @@ export class World extends DurableObject {
     }
   }
 
-  // 在线改内存，离线改数据库 JSON
-  private withData(name: string, fn: (data: PlayerData) => boolean | void): boolean {
-    const p = this.players.get(name);
-    if (p) {
-      const r = fn(p);
-      if (r !== false) this.savePlayer(p);
-      return r !== false;
+  // All edits and SQLite side effects are synchronous. Never mutate the live
+  // roster, saved fingerprint, or publish a success before the transaction returns.
+  private settle(notify: string[], change: (d: Drafts) => void, receipt?: { p: P; op?: EconomyOp }): boolean {
+    const online = new Map<P, P>(), offline = new Map<string, PlayerData>(), encoded = new Map<P, string>();
+    const edit = (p: P) => {
+      let copy = online.get(p);
+      if (!copy) { copy = structuredClone(p); online.set(p, copy); }
+      return copy;
+    };
+    const account = (name: string) => {
+      const p = this.players.get(name);
+      if (p) return edit(p);
+      let data = offline.get(name);
+      if (!data) {
+        const [r] = this.ctx.storage.sql.exec<{ data: string }>("SELECT data FROM players WHERE username=?", name).toArray();
+        if (!r) throw new Error("player row missing");
+        data = JSON.parse(r.data) as PlayerData;
+        this.normalizeData(data); offline.set(name, data);
+      }
+      return data;
+    };
+    try {
+      this.ctx.storage.transactionSync(() => {
+        change({ edit, account });
+        if (receipt?.op) edit(receipt.p).economyMark = receipt.op;
+        for (const [p, copy] of online) {
+          const data = this.playerJSON(copy);
+          if (data !== this.saved.get(p)) this.writePlayer(p.name, data);
+          encoded.set(p, data);
+        }
+        for (const [name, data] of offline) this.writePlayer(name, JSON.stringify(data));
+      });
+    } catch (e) {
+      console.error("economy save failed", errMsg(e));
+      for (const name of notify) this.toast(name, "存档未完成，本次操作未生效，请稍后再试");
+      return false;
     }
-    const rows = this.ctx.storage.sql.exec(`SELECT data FROM players WHERE username=?`, name).toArray() as any[];
-    if (!rows.length) return false;
-    let data: PlayerData;
-    try { data = JSON.parse(rows[0].data); } catch { return false; }
-    this.normalizeData(data);
-    const r = fn(data);
-    if (r === false) return false;
-    this.ctx.storage.sql.exec(`UPDATE players SET data=? WHERE username=?`, JSON.stringify(data), name);
+    for (const [p, copy] of online) {
+      Object.assign(p, copy); this.saved.set(p, encoded.get(p)!);
+    }
     return true;
   }
 
@@ -750,6 +868,7 @@ export class World extends DurableObject {
   }
 
   private maintenance(now: number, alarmDue = false) {
+    if (this.pendingKills.size) this.retryKillCredits(now);
     if (now - this.lastSaveSweep >= SAVE_MS) {
       this.lastSaveSweep = now;
       for (const p of this.players.values()) this.savePlayer(p);
@@ -883,6 +1002,7 @@ export class World extends DurableObject {
 
   private updateEnemies(now: number, dt: number) {
     for (const e of this.enemies) {
+      if (this.pendingKills.has(e.id) || (e.summonedBy && this.pendingKills.has(e.summonedBy))) continue;
       if (e.dead) {
         if (e.summonedBy) continue;
         if (now >= e.respawnAt) {
@@ -1289,7 +1409,7 @@ export class World extends DurableObject {
   }
 
   private hurtEnemy(e: Enemy, rawDmg: number, attacker: P | undefined, crit: boolean, fxTarget: string) {
-    if (e.dead) return;
+    if (e.dead || this.pendingKills.has(e.id)) return;
     const now = Date.now();
     const def = ENEMY_DEFS[e.type];
     if (def.isBoss && !e.bossScaled) {
@@ -1331,7 +1451,7 @@ export class World extends DurableObject {
     if (e.hp <= 0) this.killEnemy(e, attacker, now);
   }
 
-  private killEnemy(e: Enemy, killer: P | undefined, now: number) {
+  private finishEnemyDeath(e: Enemy, now: number) {
     const def = ENEMY_DEFS[e.type];
     e.dead = true;
     e.hp = 0;
@@ -1348,12 +1468,16 @@ export class World extends DurableObject {
         }
       }
     }
-    if (e.summonedBy) { e.damagers.clear(); return; }
+    e.damagers.clear();
+  }
+
+  private killEnemy(e: Enemy, killer: P | undefined, now: number) {
+    if (e.summonedBy) { this.finishEnemyDeath(e, now); return; }
+    const def = ENEMY_DEFS[e.type];
     // 参与者 + 他们的在线队友
     const participants = new Set<string>();
     for (const [name, t] of e.damagers) if (now - t < 30000 && this.players.has(name)) participants.add(name);
     if (killer) participants.add(killer.name);
-    e.damagers.clear();
     const recipients = new Set<string>(participants);
     for (const name of participants) {
       const p = this.players.get(name);
@@ -1361,44 +1485,119 @@ export class World extends DurableObject {
       const party = this.parties.get(p.partyId);
       if (party) for (const m of party.members) if (this.players.has(m)) recipients.add(m);
     }
+    const notices: RewardNotice[] = [], worldNotices: string[] = [];
+    if (!recipients.size) { this.finishEnemyDeath(e, now); return; }
+    // Freeze exactly which accounts, drops (including UID/rolls), original
+    // bounty and party bonus earned this defeat. Never save stale whole-player
+    // snapshots for delayed payouts: players may keep trading or log out.
+    const drafts = new Map([...recipients].map(name => [name, structuredClone(this.players.get(name)!)]));
     if (def.isBoss) {
       for (const name of recipients) {
-        const p = this.players.get(name);
-        if (p) this.grantBossRewards(p, e.type);
+        const p = drafts.get(name);
+        if (p) this.grantBossRewards(notices, p, e.type);
       }
-      this.broadcastToast(`${def.name}被击败了！${e.respawn} 秒后重生。`);
+      worldNotices.push(`${def.name}被击败了！${e.respawn} 秒后重生。`);
     } else if (e.elite) {
       const partyBonus = this.partyEliteBonus(participants);
       for (const name of recipients) {
-        const p = this.players.get(name);
+        const p = drafts.get(name);
         if (!p) continue;
         let baseGold: number;
-        if (e.type === "troll") { this.grantEliteRewards(p); baseGold = 40; }
+        if (e.type === "troll") { this.grantEliteRewards(notices, p); baseGold = 40; }
         else {
           const gold = Math.round(((e.gold[0] + e.gold[1]) / 2) * 1.8);
           baseGold = gold;
-          this.giveGold(p, gold, `击败${enemyLabel(e)} +${gold} 金币`);
+          this.giveGold(notices, p, gold, `击败${enemyLabel(e)} +${gold} 金币`);
           const pool = ELITE_POOLS[e.type] ?? ELITE_POOLS.archer;
-          this.grantItem(p, pool[Math.floor(Math.random() * pool.length)], "elite");
+          this.grantItem(notices, p, pool[Math.floor(Math.random() * pool.length)], "elite");
         }
         const pct = partyBonus.get(name);
         if (pct) {
           const bonus = Math.max(1, Math.round(baseGold * pct));
-          this.giveGold(p, bonus, `组队精英奖励 +${bonus} 金币（+${Math.round(pct * 100)}%）`);
+          this.giveGold(notices, p, bonus, `组队精英奖励 +${bonus} 金币（+${Math.round(pct * 100)}%）`);
         }
       }
-      this.broadcastToast(`${enemyLabel(e)}被击败了！`);
+      worldNotices.push(`${enemyLabel(e)}被击败了！`);
     } else {
       for (const name of recipients) {
-        const p = this.players.get(name);
+        const p = drafts.get(name);
         if (!p) continue;
         const gold = e.gold[0] + Math.floor(Math.random() * (e.gold[1] - e.gold[0] + 1));
-        this.giveGold(p, gold, `击败${ENEMY_DEFS[e.type].name} +${gold} 金币`);
+        this.giveGold(notices, p, gold, `击败${ENEMY_DEFS[e.type].name} +${gold} 金币`);
       }
     }
     for (const name of participants) {
+      const p = drafts.get(name);
+      if (p) this.advanceBounty(notices, p, e.type);
+    }
+    const credits = [...drafts].map(([name, after]): KillCredit => {
+      const before = this.players.get(name)!;
+      return { name, gold: after.gold - before.gold, items: after.inventory.slice(before.inventory.length),
+        firstBoss: after.bossClears.find(t => !before.bossClears.includes(t)),
+        bountyIndex: after.bounty && before.bounty && after.bounty.have > before.bounty.have ? before.bounty.index : undefined };
+    });
+    const plan: KillPlan = { enemy: e.id, credits, notices, worldNotices };
+    if (this.payKill(plan, false)) { this.announceKill(plan, now, false); return; }
+    // No death or respawn clock before payout; repeated hits cannot reroll it.
+    e.hp = 1; e.kx = e.ky = 0;
+    this.cancelTelegraphs(e.id);
+    for (const add of this.enemies) if (add.summonedBy === e.id) this.cancelTelegraphs(add.id);
+    const job = { plan, journaled: false, retryAt: now + 5000 };
+    this.pendingKills.set(e.id, job);
+    this.journalKill(job);
+    for (const c of credits) this.toast(c.name, "奖励正在结算，系统会自动重试，无需再次击打");
+    this.ctx.waitUntil(this.armKillRetry(now).catch(e => console.error("reward retry alarm failed", errMsg(e))));
+  }
+
+  private payKill(plan: KillPlan, journaled: boolean) {
+    return this.settle([], d => {
+      for (const c of plan.credits) {
+        const p = d.account(c.name);
+        p.gold = Math.floor(p.gold) + c.gold;
+        for (const item of c.items) {
+          if (ITEMS[item.itemId]?.slot === "spell" && p.inventory.some(i => i.itemId === item.itemId)) p.gold += 50;
+          else p.inventory.push(item);
+        }
+        if (c.firstBoss && !p.bossClears.includes(c.firstBoss)) { p.bossClears.push(c.firstBoss); p.bossKills++; }
+        if (c.bountyIndex !== undefined && p.bounty?.index === c.bountyIndex && p.bounty.have < p.bounty.need) p.bounty.have++;
+      }
+      // Atomic with ALL online/offline player changes. If the journal was
+      // already consumed, throw so no credits can be applied a second time.
+      if (journaled && this.ctx.storage.sql.exec("DELETE FROM meta WHERE key=?", "pendingKill:" + plan.enemy).rowsWritten !== 1)
+        throw new Error("missing reward journal");
+    });
+  }
+
+  private announceKill(plan: KillPlan, now: number, deferred: boolean) {
+    const e = this.enemies.find(e => e.id === plan.enemy);
+    if (e) this.finishEnemyDeath(e, now);
+    for (const { name } of plan.credits) {
       const p = this.players.get(name);
-      if (p) this.advanceBounty(p, e.type);
+      if (p) { this.sendSync(p); if (deferred) this.toast(name, "击杀奖励已补发，请查看背包和金币"); }
+    }
+    if (!deferred) for (const [who, text] of plan.notices) this.toast(who, text);
+    for (const text of plan.worldNotices) this.broadcastToast(text);
+  }
+
+  private journalKill(job: PendingKill) {
+    if (job.journaled) return;
+    try {
+      this.ctx.storage.sql.exec("INSERT INTO meta (key,value) VALUES (?,?)", "pendingKill:" + job.plan.enemy, JSON.stringify(job.plan));
+      job.journaled = true;
+    } catch (e) { console.error("reward journal unavailable; defeat not confirmed", errMsg(e)); }
+  }
+
+  private async armKillRetry(now: number) {
+    const due = await this.ctx.storage.getAlarm();
+    if (due === null || due > now + WATCHDOG_MS) await this.ctx.storage.setAlarm(now + WATCHDOG_MS);
+  }
+
+  private retryKillCredits(now: number) {
+    for (const [id, job] of this.pendingKills) {
+      if (job.retryAt > now) continue;
+      job.retryAt = now + WATCHDOG_MS;
+      if (!this.payKill(job.plan, job.journaled)) { this.journalKill(job); continue; }
+      this.pendingKills.delete(id); this.announceKill(job.plan, now, true);
     }
   }
 
@@ -1418,13 +1617,11 @@ export class World extends DurableObject {
     return bonus;
   }
 
-  private advanceBounty(p: P, type: string) {
+  private advanceBounty(notices: RewardNotice[], p: P, type: string) {
     const b = p.bounty;
     if (!b || b.type !== type || b.have >= b.need) return;
     b.have++;
-    this.savePlayer(p);
-    this.sendSync(p);
-    if (b.have >= b.need) this.toast(p.name, `悬赏完成：${ENEMY_DEFS[type]?.name ?? type} ${b.need}/${b.need}，可领取 ${b.gold} 金币`);
+    if (b.have >= b.need) notices.push([p.name, `悬赏完成：${ENEMY_DEFS[type]?.name ?? type} ${b.need}/${b.need}，可领取 ${b.gold} 金币`]);
   }
 
   private handleBounty(p: P, msg: any) {
@@ -1434,27 +1631,26 @@ export class World extends DurableObject {
     if (b.have < b.need) { this.toast(p.name, "悬赏尚未完成"); return; }
     const reward = b.gold;
     const label = ENEMY_DEFS[b.type]?.name ?? b.type;
-    p.bounty = makeBounty(b.index + 1);
-    this.giveGold(p, reward, `领取悬赏 ${label} +${reward} 金币`);
+    if (!this.settle([p.name], d => {
+      const draft = d.edit(p); draft.bounty = makeBounty(b.index + 1);
+      draft.gold = Math.floor(draft.gold) + reward;
+    }, { p, op: msg.op })) return;
+    this.toast(p.name, `领取悬赏 ${label} +${reward} 金币`);
     this.sendSync(p);
   }
 
-  private giveGold(p: P, amount: number, msg?: string) {
+  private giveGold(notices: RewardNotice[], p: P, amount: number, msg?: string) {
     if (amount <= 0) return;
     p.gold = Math.floor(p.gold) + Math.floor(amount);
-    this.savePlayer(p);
-    this.sendSync(p);
-    if (msg) this.toast(p.name, msg);
+    if (msg) notices.push([p.name, msg]);
   }
 
-  private grantItem(p: P, itemId: string, kind: "plain" | "chest" | "elite" | "boss" = "plain"): boolean {
+  private grantItem(notices: RewardNotice[], p: P, itemId: string, kind: "plain" | "chest" | "elite" | "boss" = "plain"): boolean {
     const def = ITEMS[itemId];
     if (!def) return false;
     if (def.slot === "spell" && p.inventory.some((i) => i.itemId === itemId)) {
       p.gold = Math.floor(p.gold) + 50;
-      this.toast(p.name, `已拥有「${def.name}」，转化为 50 金币`);
-      this.savePlayer(p);
-      this.sendSync(p);
+      notices.push([p.name, `已拥有「${def.name}」，转化为 50 金币`]);
       return false;
     }
     const inst: ItemInstance = { uid: crypto.randomUUID(), itemId };
@@ -1464,20 +1660,18 @@ export class World extends DurableObject {
       inst.affixes = rollAffixes(itemId, q);
     }
     p.inventory.push(inst);
-    this.savePlayer(p);
-    this.sendSync(p);
-    this.toast(p.name, `获得装备：${def.name}${q > 0 ? `（${QUALITY_NAMES[q]}）` : ""}`);
-    if (inst.affixes?.length) this.toast(p.name, `词条：${inst.affixes.map(affixText).join("、")}`);
+    notices.push([p.name, `获得装备：${def.name}${q > 0 ? `（${QUALITY_NAMES[q]}）` : ""}`]);
+    if (inst.affixes?.length) notices.push([p.name, `词条：${inst.affixes.map(affixText).join("、")}`]);
     return true;
   }
 
-  private grantEliteRewards(p: P) {
-    this.grantItem(p, "great_sword", "elite");
-    this.grantItem(p, "blood_amulet", "elite");
-    this.giveGold(p, 40, "击败森林巨魔 +40 金币");
+  private grantEliteRewards(notices: RewardNotice[], p: P) {
+    this.grantItem(notices, p, "great_sword", "elite");
+    this.grantItem(notices, p, "blood_amulet", "elite");
+    this.giveGold(notices, p, 40, "击败森林巨魔 +40 金币");
   }
 
-  private grantBossRewards(p: P, bossType = "boss") {
+  private grantBossRewards(notices: RewardNotice[], p: P, bossType = "boss") {
     const first = !p.bossClears.includes(bossType);
     if (first) {
       p.bossClears.push(bossType);
@@ -1488,9 +1682,9 @@ export class World extends DurableObject {
         caveboss: { name: "地脉守卫", items: ["chain_lightning", "dragon_scale", "blood_reaper"], gold: 320 },
       };
       const r = rewards[bossType] ?? rewards.boss;
-      this.toast(p.name, `首杀奖励：${r.name}的宝藏！`);
-      for (const id of r.items) this.grantItem(p, id, "boss");
-      this.giveGold(p, r.gold, `首杀${r.name} +${r.gold} 金币`);
+      notices.push([p.name, `首杀奖励：${r.name}的宝藏！`]);
+      for (const id of r.items) this.grantItem(notices, p, id, "boss");
+      this.giveGold(notices, p, r.gold, `首杀${r.name} +${r.gold} 金币`);
     } else {
       const repeat: Record<string, { name: string; gold: number }> = {
         boss: { name: "遗迹守卫", gold: 80 },
@@ -1498,17 +1692,14 @@ export class World extends DurableObject {
         caveboss: { name: "地脉守卫", gold: 120 },
       };
       const rr = repeat[bossType] ?? repeat.boss;
-      this.giveGold(p, rr.gold, `再次击败${rr.name} +${rr.gold} 金币`);
-      this.grantItem(p, BOSS_REPEAT_POOL[Math.floor(Math.random() * BOSS_REPEAT_POOL.length)], "elite");
+      this.giveGold(notices, p, rr.gold, `再次击败${rr.name} +${rr.gold} 金币`);
+      this.grantItem(notices, p, BOSS_REPEAT_POOL[Math.floor(Math.random() * BOSS_REPEAT_POOL.length)], "elite");
     }
-    this.savePlayer(p);
-    this.sendSync(p);
   }
 
   private openVines(by: string) {
     if (this.flags.vines) return;
-    this.flags = { ...this.flags, vines: true };
-    this.persistFlags();
+    if (!this.persistFlags({ ...this.flags, vines: true }, by)) return;
     const cx = (VINE_TILES[1].tx + 0.5) * TILE;
     const cy = (VINE_TILES[1].ty + 0.5) * TILE;
     this.broadcast({ t: "fx", kind: "gate", gate: "vines", x: cx, y: cy });
@@ -1518,8 +1709,7 @@ export class World extends DurableObject {
 
   private breakBoulder(by: P) {
     if (this.flags.boulder) return;
-    this.flags = { ...this.flags, boulder: true };
-    this.persistFlags();
+    if (!this.persistFlags({ ...this.flags, boulder: true }, by.name)) return;
     const cx = (CRACK_TILE.tx + 0.5) * TILE;
     const cy = (CRACK_TILE.ty + 0.5) * TILE;
     this.broadcast({ t: "fx", kind: "gate", gate: "boulder", x: cx, y: cy });
@@ -1527,10 +1717,14 @@ export class World extends DurableObject {
     this.pushFlags();
   }
 
-  private persistFlags() {
+  private persistFlags(next: WorldFlags, by: string) {
     try {
-      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('flags', ?)`, JSON.stringify(this.flags));
-    } catch (e) { console.error("persistFlags failed", errMsg(e)); }
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('flags', ?)`, JSON.stringify(next));
+      this.flags = next; return true;
+    } catch (e) {
+      console.error("persistFlags failed", errMsg(e));
+      this.toast(by, "世界进度未能保存，请稍后再试"); return false;
+    }
   }
 
   private pushFlags() {
@@ -1553,9 +1747,9 @@ export class World extends DurableObject {
   }
 
   private normAngle(a: number) {
-    while (a > Math.PI) a -= Math.PI * 2;
-    while (a < -Math.PI) a += Math.PI * 2;
-    return a;
+    const turn = 2 * Math.PI;
+    const bounded = a % turn;
+    return bounded > Math.PI ? bounded - turn : bounded < -Math.PI ? bounded + turn : bounded;
   }
 
   // ---------- client messages ----------
@@ -1743,12 +1937,15 @@ export class World extends DurableObject {
       if (p.opened.includes(c.id)) continue;
       const l = CHEST_LOOT[c.id];
       if (!l) continue;
-      p.opened.push(c.id);
-      this.savePlayer(p);
+      const notices: RewardNotice[] = [];
+      if (!this.settle([p.name], d => {
+        const draft = d.edit(p); draft.opened.push(c.id);
+        for (const id of l.items) this.grantItem(notices, draft, id, "chest");
+        this.giveGold(notices, draft, l.gold, `宝箱金币 +${l.gold}`);
+      })) return;
       this.broadcast({ t: "fx", kind: "chest", chest: c.id, x: c.x, y: c.y });
       this.toast(p.name, `打开了${c.name}！`);
-      for (const id of l.items) this.grantItem(p, id, "chest");
-      this.giveGold(p, l.gold, `宝箱金币 +${l.gold}`);
+      for (const [who, text] of notices) this.toast(who, text);
       this.sendSync(p);
       return;
     }
@@ -1756,12 +1953,14 @@ export class World extends DurableObject {
     const shrine = SHRINE_POS_LIST.find((s) => Math.hypot(s.x - p.x, s.y - p.y) <= 60);
     if (shrine) {
       const isNew = !p.waygates.includes(shrine.id);
-      if (isNew) p.waygates.push(shrine.id);
-      p.checkpoint = { x: shrine.x, y: shrine.y };
-      p.hp = p.stats.maxHp;
-      p.mp = p.stats.maxMp;
-      p.invulnUntil = Math.max(p.invulnUntil, now + 500);
-      this.savePlayer(p);
+      if (!this.settle([p.name], d => {
+        const draft = d.edit(p);
+        if (isNew) draft.waygates.push(shrine.id);
+        draft.checkpoint = { x: shrine.x, y: shrine.y };
+        draft.hp = draft.stats.maxHp;
+        draft.mp = draft.stats.maxMp;
+        draft.invulnUntil = Math.max(draft.invulnUntil, now + 500);
+      })) return;
       this.broadcast({ t: "fx", kind: "shrine", user: p.name, x: shrine.x, y: shrine.y });
       this.toast(p.name, isNew
         ? `点亮${shrine.name}：生命与法力已回满，存档点已更新，传送目的地已解锁。`
@@ -1778,8 +1977,7 @@ export class World extends DurableObject {
       else if (s.id === "seal2") next.seal2 = true;
       else if (s.id === "seal3") next.seal3 = true;
       next.caveGate = next.seal1 && next.seal2 && next.seal3;
-      this.flags = next;
-      this.persistFlags();
+      if (!this.persistFlags(next, p.name)) return;
       const count = Number(next.seal1) + Number(next.seal2) + Number(next.seal3);
       this.broadcast({ t: "fx", kind: "seal", user: p.name, x: s.x, y: s.y, count });
       this.pushFlags();
@@ -1795,8 +1993,7 @@ export class World extends DurableObject {
     }
     // 腐沼图腾：转动后开启南部荆棘门
     if (!this.flags.mireGate && Math.hypot(TOTEM_POS.x - p.x, TOTEM_POS.y - p.y) <= 60) {
-      this.flags = { ...this.flags, mireGate: true };
-      this.persistFlags();
+      if (!this.persistFlags({ ...this.flags, mireGate: true }, p.name)) return;
       const gx = ((MIRE_GATE.x0 + MIRE_GATE.x1 + 1) / 2) * TILE;
       const gy = (MIRE_GATE.ty + 0.5) * TILE;
       this.broadcast({ t: "fx", kind: "gate", gate: "mireGate", x: gx, y: gy });
@@ -1813,12 +2010,14 @@ export class World extends DurableObject {
     if (!p.waygates.includes(id)) { this.toast(p.name, "尚未点亮该神龛，无法传送"); return; }
     if (p.duelWith) { this.toast(p.name, "决斗中无法传送"); return; }
     const fromX = p.x, fromY = p.y;
-    p.x = shrine.x; p.y = shrine.y;
-    p.keys = { up: false, down: false, left: false, right: false };
-    p.invulnUntil = Math.max(p.invulnUntil, now + 1500);
+    if (!this.settle([p.name], d => {
+      const draft = d.edit(p);
+      draft.x = shrine.x; draft.y = shrine.y;
+      draft.keys = { up: false, down: false, left: false, right: false };
+      draft.invulnUntil = Math.max(draft.invulnUntil, now + 1500);
+    })) return;
     this.broadcast({ t: "fx", kind: "travel", user: p.name, x: fromX, y: fromY, x2: shrine.x, y2: shrine.y });
     this.toast(p.name, `传送至${shrine.name}`);
-    this.savePlayer(p);
     this.sendTo(p.name, { t: "respawn", x: shrine.x, y: shrine.y, now: Date.now() });
   }
 
@@ -1836,15 +2035,17 @@ export class World extends DurableObject {
       if (this.isTradeLocked(p, uid)) { this.toast(p.name, "该物品正在交易中，无法更换"); return; }
       itemId = inst.itemId;
     }
-    const oldMaxHp = p.stats.maxHp, oldMaxMp = p.stats.maxMp;
-    const newEquipped: Equipment = { ...p.equipped };
-    if (uid) newEquipped[slot] = uid; else delete newEquipped[slot];
-    const newStats = deriveStats(p.inventory, newEquipped);
-    p.equipped = newEquipped;
-    p.stats = newStats;
-    p.hp = Math.min(newStats.maxHp, p.hp + Math.max(0, newStats.maxHp - oldMaxHp));
-    p.mp = Math.min(newStats.maxMp, p.mp + Math.max(0, newStats.maxMp - oldMaxMp));
-    this.savePlayer(p);
+    if (!this.settle([p.name], d => {
+      const draft = d.edit(p);
+      const oldMaxHp = draft.stats.maxHp, oldMaxMp = draft.stats.maxMp;
+      const newEquipped: Equipment = { ...draft.equipped };
+      if (uid) newEquipped[slot] = uid; else delete newEquipped[slot];
+      const newStats = deriveStats(draft.inventory, newEquipped);
+      draft.equipped = newEquipped;
+      draft.stats = newStats;
+      draft.hp = Math.min(newStats.maxHp, draft.hp + Math.max(0, newStats.maxHp - oldMaxHp));
+      draft.mp = Math.min(newStats.maxMp, draft.mp + Math.max(0, newStats.maxMp - oldMaxMp));
+    }, { p, op: msg.op })) return;
     this.sendSync(p);
     this.toast(p.name, `已装备：${itemId ? itemName(itemId) : "（空）"}`);
     this.broadcast({ t: "fx", kind: "equip", user: p.name, x: p.x, y: p.y });
@@ -1862,15 +2063,17 @@ export class World extends DurableObject {
     if (plus >= MAX_PLUS) { this.toast(p.name, `已达最大强化等级 +${MAX_PLUS}`); return; }
     const cost = enhanceCost(inst);
     if (Math.floor(p.gold) < cost) { this.toast(p.name, `金币不足，强化需要 ${cost} 金币`); return; }
-    p.gold = Math.floor(p.gold) - cost;
-    inst.plus = plus + 1;
-    const oldStats = p.stats;
-    p.stats = deriveStats(p.inventory, p.equipped);
-    p.hp = Math.min(p.stats.maxHp, p.hp + Math.max(0, p.stats.maxHp - oldStats.maxHp));
-    p.mp = Math.min(p.stats.maxMp, p.mp + Math.max(0, p.stats.maxMp - oldStats.maxMp));
-    this.savePlayer(p);
+    if (!this.settle([p.name], d => {
+      const draft = d.edit(p);
+      draft.gold = Math.floor(draft.gold) - cost;
+      draft.inventory.find(i => i.uid === uid)!.plus = plus + 1;
+      const oldStats = draft.stats;
+      draft.stats = deriveStats(draft.inventory, draft.equipped);
+      draft.hp = Math.min(draft.stats.maxHp, draft.hp + Math.max(0, draft.stats.maxHp - oldStats.maxHp));
+      draft.mp = Math.min(draft.stats.maxMp, draft.mp + Math.max(0, draft.stats.maxMp - oldStats.maxMp));
+    }, { p, op: msg.op })) return;
     this.sendSync(p);
-    this.toast(p.name, `强化成功：${def.name} +${inst.plus}（花费 ${cost} 金币）`);
+    this.toast(p.name, `强化成功：${def.name} +${plus + 1}（花费 ${cost} 金币）`);
     this.broadcast({ t: "fx", kind: "enhance", user: p.name, x: p.x, y: p.y, aim: now });
   }
 
@@ -2018,7 +2221,7 @@ export class World extends DurableObject {
       return { itemId: inst?.itemId ?? "", name: inst ? itemName(inst.itemId) : "未知物品" };
     });
     return {
-      id: t.id, other: iAmA ? t.b : t.a,
+      id: t.id, revision: t.revision, other: iAmA ? t.b : t.a,
       myItems: iAmA ? t.itemsA : t.itemsB, theirItems: iAmA ? t.itemsB : t.itemsA,
       theirGoods,
       myGold: iAmA ? t.goldA : t.goldB, theirGold: iAmA ? t.goldB : t.goldA,
@@ -2077,7 +2280,7 @@ export class World extends DurableObject {
       if (!from) { this.toast(p.name, "对方已离线"); return; }
       if (p.tradeId || from.tradeId) { this.toast(p.name, "有人正在交易中"); return; }
       if (Math.hypot(p.x - from.x, p.y - from.y) > 150 || p.dead || from.dead) { this.toast(p.name, "距离太远，无法交易"); return; }
-      const t: Trade = { id: `t${this.seq++}`, a: from.name, b: p.name, itemsA: [], itemsB: [], goldA: 0, goldB: 0, confirmA: false, confirmB: false };
+      const t: Trade = { revision: 0, id: crypto.randomUUID(), a: from.name, b: p.name, itemsA: [], itemsB: [], goldA: 0, goldB: 0, confirmA: false, confirmB: false };
       this.trades.set(t.id, t);
       from.tradeId = t.id; p.tradeId = t.id;
       this.sendTrade(t);
@@ -2093,6 +2296,10 @@ export class World extends DurableObject {
     }
     const t = p.tradeId ? this.trades.get(p.tradeId) : null;
     if (!t) return;
+    if ((msg.tradeId !== undefined && msg.tradeId !== t.id) ||
+        (msg.revision !== undefined && msg.revision !== t.revision)) {
+      this.sendTrade(t); this.toast(p.name, "报价已更新，请重新核对"); return;
+    }
     const side = p.name === t.a ? "A" : "B";
     if (action === "offer") {
       const rawItems = Array.isArray(msg.items) ? (msg.items as unknown[]).map((x) => String(x)) : [];
@@ -2107,7 +2314,7 @@ export class World extends DurableObject {
         if (Object.values(p.equipped).includes(uid)) { this.toast(p.name, "请先卸下已装备的物品"); return; }
       }
       if (side === "A") { t.itemsA = items; t.goldA = gold; } else { t.itemsB = items; t.goldB = gold; }
-      t.confirmA = false; t.confirmB = false;
+      t.revision++; t.confirmA = false; t.confirmB = false;
       this.sendTrade(t);
       return;
     }
@@ -2133,16 +2340,19 @@ export class World extends DurableObject {
       const inst = b.inventory.find((i) => i.uid === uid);
       if (!inst || Object.values(b.equipped).includes(uid) || a.inventory.some((i) => i.uid === uid)) { this.cancelTrade(t, "交易失败：物品状态已变化"); return; }
     }
-    const invA = a.inventory, invB = b.inventory;
-    const moveA = invA.filter((i) => t.itemsA.includes(i.uid));
-    const moveB = invB.filter((i) => t.itemsB.includes(i.uid));
-    a.inventory = invA.filter((i) => !t.itemsA.includes(i.uid)).concat(moveB);
-    b.inventory = invB.filter((i) => !t.itemsB.includes(i.uid)).concat(moveA);
-    a.gold = Math.floor(a.gold) - t.goldA + t.goldB;
-    b.gold = Math.floor(b.gold) - t.goldB + t.goldA;
+    if (!this.settle([a.name, b.name], d => {
+      const left = d.edit(a), right = d.edit(b);
+      const invA = left.inventory, invB = right.inventory;
+      left.inventory = invA.filter(i => !t.itemsA.includes(i.uid)).concat(invB.filter(i => t.itemsB.includes(i.uid)));
+      right.inventory = invB.filter(i => !t.itemsB.includes(i.uid)).concat(invA.filter(i => t.itemsA.includes(i.uid)));
+      left.gold = Math.floor(left.gold) - t.goldA + t.goldB;
+      right.gold = Math.floor(right.gold) - t.goldB + t.goldA;
+    })) {
+      // Never silently complete later after a failed consent/settlement attempt.
+      t.confirmA = t.confirmB = false; t.revision++; this.sendTrade(t); return;
+    }
     a.tradeId = null; b.tradeId = null;
     this.trades.delete(t.id);
-    this.savePlayer(a); this.savePlayer(b);
     this.sendSync(a); this.sendSync(b);
     for (const p of [a, b]) {
       this.sendTo(p.name, { t: "trade", trade: null, reason: "交易完成" });
@@ -2164,16 +2374,17 @@ export class World extends DurableObject {
 
   private expireMarket(now: number): number {
     const sql = this.ctx.storage.sql;
-    const rows = sql.exec(`SELECT id, seller, uid, item_id, inst FROM market WHERE expires_at <= ?`, now).toArray() as any[];
+    const rows = sql.exec(`SELECT id, seller, uid, item_id, inst FROM market WHERE expires_at <= ? ORDER BY expires_at LIMIT 50`, now).toArray() as any[];
     let changed = 0;
     for (const r of rows) {
-      sql.exec(`DELETE FROM market WHERE id=?`, r.id);
-      const ok = this.withData(String(r.seller), (data) => {
-        if (!data.inventory.some((i) => i.uid === r.uid)) data.inventory.push(this.rowInst(r));
-      });
+      if (!this.settle([String(r.seller)], d => {
+        const data = d.account(String(r.seller));
+        if (!data.inventory.some(i => i.uid === r.uid)) data.inventory.push(this.rowInst(r));
+        sql.exec(`DELETE FROM market WHERE id=?`, r.id);
+      })) continue;
       changed++;
       const p = this.players.get(String(r.seller));
-      if (ok && p) this.sendSync(p);
+      if (p) this.sendSync(p);
       if (p) this.toast(p.name, `拍卖物品「${itemName(r.item_id)}」已过期，已退回背包`);
     }
     return changed;
@@ -2190,6 +2401,8 @@ export class World extends DurableObject {
       };
     });
   }
+
+  private sendMarket(name: string) { this.sendTo(name, { t: "marketList", listings: this.marketList(), sales: this.marketSales() }); }
 
   private broadcastMarket() {
     this.broadcast({ t: "marketList", listings: this.marketList(), sales: this.marketSales() });
@@ -2213,7 +2426,7 @@ export class World extends DurableObject {
   private handleMarket(p: P, msg: any, now: number) {
     const action = String(msg.action || "");
     const sql = this.ctx.storage.sql;
-    if (action === "list") { this.broadcastMarket(); return; }
+    if (action === "list") { this.sendMarket(p.name); return; }
     if (action === "sell") {
       const price = Math.floor(Number(msg.price));
       if (!Number.isFinite(price) || price < 1 || price > 999999) { this.toast(p.name, "价格需在 1 到 999999 金币之间"); return; }
@@ -2222,24 +2435,26 @@ export class World extends DurableObject {
       if (!inst) { this.toast(p.name, "物品不在背包中"); return; }
       if (Object.values(p.equipped).includes(uid)) { this.toast(p.name, "请先卸下要出售的装备"); return; }
       if (this.isTradeLocked(p, uid)) { this.toast(p.name, "交易中的物品无法上架"); return; }
-      if (this.expireMarket(now) > 0) { /* 清理过期 */ }
-      p.inventory = p.inventory.filter((i) => i.uid !== uid);
-      sql.exec(`INSERT INTO market (seller, uid, item_id, price, expires_at, created_at, inst) VALUES (?,?,?,?,?,?,?)`, p.name, uid, inst.itemId, price, now + 48 * 3600 * 1000, now, JSON.stringify(inst));
-      this.savePlayer(p);
+      if (!this.settle([p.name], d => {
+        const draft = d.edit(p); draft.inventory = draft.inventory.filter(i => i.uid !== uid);
+        sql.exec(`INSERT INTO market (seller, uid, item_id, price, expires_at, created_at, inst) VALUES (?,?,?,?,?,?,?)`, p.name, uid, inst.itemId, price, now + 48 * 3600 * 1000, now, JSON.stringify(inst));
+      }, { p, op: msg.op })) return;
       this.sendSync(p);
       this.broadcastMarket();
       this.toast(p.name, `已上架「${itemName(inst.itemId)}」，售价 ${price} 金币（成交后扣 5% 手续费，48 小时未售出自动退回）`);
       return;
     }
-    this.expireMarket(now);
     if (action === "cancel") {
       const id = Number(msg.id);
-      const rows = sql.exec(`SELECT id, seller, uid, item_id, inst FROM market WHERE id=?`, id).toArray() as any[];
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      const rows = sql.exec(`SELECT id, seller, uid, item_id, inst FROM market WHERE id=? AND expires_at > ?`, id, now).toArray() as any[];
       const r = rows[0];
-      if (!r || r.seller !== p.name) { this.toast(p.name, "找不到你的这件拍卖品"); this.broadcastMarket(); return; }
-      sql.exec(`DELETE FROM market WHERE id=?`, id);
-      if (!p.inventory.some((i) => i.uid === r.uid)) p.inventory.push(this.rowInst(r));
-      this.savePlayer(p);
+      if (!r || r.seller !== p.name) { this.toast(p.name, "找不到你的这件拍卖品"); this.sendMarket(p.name); return; }
+      if (!this.settle([p.name], d => {
+        const draft = d.edit(p);
+        if (!draft.inventory.some(i => i.uid === r.uid)) draft.inventory.push(this.rowInst(r));
+        sql.exec(`DELETE FROM market WHERE id=?`, id);
+      }, { p, op: msg.op })) return;
       this.sendSync(p);
       this.broadcastMarket();
       this.toast(p.name, `已下架并收回「${itemName(r.item_id)}」`);
@@ -2247,24 +2462,27 @@ export class World extends DurableObject {
     }
     if (action === "buy") {
       const id = Number(msg.id);
-      const rows = sql.exec(`SELECT id, seller, uid, item_id, price, inst FROM market WHERE id=?`, id).toArray() as any[];
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      const rows = sql.exec(`SELECT id, seller, uid, item_id, price, inst FROM market WHERE id=? AND expires_at > ?`, id, now).toArray() as any[];
       const r = rows[0];
-      if (!r) { this.toast(p.name, "拍卖品已被买走或下架"); this.broadcastMarket(); return; }
+      if (!r) { this.toast(p.name, "拍卖品已被买走或下架"); this.sendMarket(p.name); return; }
       if (r.seller === p.name) { this.toast(p.name, "不能购买自己上架的物品"); return; }
       if (p.gold < Number(r.price)) { this.toast(p.name, "金币不足"); return; }
       const sold = this.rowInst(r);
-      sql.exec(`DELETE FROM market WHERE id=?`, id);
-      p.gold = Math.floor(p.gold) - Number(r.price);
-      p.inventory.push(sold);
       const income = Math.floor(Number(r.price) * 0.95);
-      sql.exec(
-        `INSERT INTO market_sales (seller, buyer, item_id, price, income, q, plus, affixes, at) VALUES (?,?,?,?,?,?,?,?,?)`,
-        String(r.seller), p.name, String(r.item_id), Number(r.price), income, sold.q ?? 0, sold.plus ?? 0,
-        JSON.stringify(sold.affixes ?? []), now,
-      );
-      sql.exec(`DELETE FROM market_sales WHERE id <= (SELECT COALESCE(MAX(id), 0) - 200 FROM market_sales)`);
-      this.savePlayer(p);
-      this.withData(String(r.seller), (data) => { data.gold = Math.floor(data.gold) + income; });
+      if (!this.settle([p.name], d => {
+        const buyer = d.edit(p), seller = d.account(String(r.seller));
+        if (buyer.inventory.some(i => i.uid === sold.uid) || seller.inventory.some(i => i.uid === sold.uid)) throw new Error("item ownership conflict");
+        sql.exec(`DELETE FROM market WHERE id=?`, id);
+        buyer.gold = Math.floor(buyer.gold) - Number(r.price); buyer.inventory.push(sold);
+        seller.gold = Math.floor(seller.gold) + income;
+        sql.exec(
+          `INSERT INTO market_sales (seller, buyer, item_id, price, income, q, plus, affixes, at) VALUES (?,?,?,?,?,?,?,?,?)`,
+          String(r.seller), p.name, String(r.item_id), Number(r.price), income, sold.q ?? 0, sold.plus ?? 0,
+          JSON.stringify(sold.affixes ?? []), now,
+        );
+        sql.exec(`DELETE FROM market_sales WHERE id <= (SELECT COALESCE(MAX(id), 0) - 200 FROM market_sales)`);
+      }, { p, op: msg.op })) return;
       this.sendSync(p);
       const seller = this.players.get(String(r.seller));
       if (seller) this.sendSync(seller);
@@ -2306,12 +2524,11 @@ export class World extends DurableObject {
     const expectedL = 1 / (1 + Math.pow(10, (wr - lr) / 400));
     const wDelta = Math.max(1, Math.round(32 * (1 - expectedW)));
     const lDelta = Math.max(1, Math.round(32 * (1 - expectedL)));
-    winner.arenaRating = Math.max(0, wr + wDelta);
-    loser.arenaRating = Math.max(0, lr - lDelta);
-    winner.arenaWins += 1;
-    loser.arenaLosses += 1;
-    this.savePlayer(winner);
-    this.savePlayer(loser);
+    if (!this.settle([winner.name, loser.name], d => {
+      const w = d.edit(winner), l = d.edit(loser);
+      w.arenaRating = Math.max(0, wr + wDelta); l.arenaRating = Math.max(0, lr - lDelta);
+      w.arenaWins++; l.arenaLosses++;
+    })) return;
     this.sendSync(winner);
     this.sendSync(loser);
     this.toast(winner.name, `竞技场积分 +${wDelta}（当前 ${winner.arenaRating}）`);

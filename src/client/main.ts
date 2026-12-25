@@ -1,3 +1,4 @@
+import { sequenced } from "../shared/economy-command";
 import "./style.css";
 import Phaser from "phaser";
 import {
@@ -141,8 +142,10 @@ function refreshEnabled() {
   bridge.enabled = enabled;
 }
 
+let economyStream = "", economySeq = 0;
 function send(msg: any) {
   if (socket && socket.readyState === WebSocket.OPEN) {
+    if (economyStream && sequenced(msg.t, msg.action)) msg = { ...msg, op: { stream: economyStream, seq: ++economySeq } };
     socket.send(JSON.stringify(msg));
     return true;
   }
@@ -337,7 +340,7 @@ function connect() {
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const sock = new WebSocket(`${proto}//${location.host}/ws`);
-  socket = sock;
+  socket = sock; economyStream = ""; economySeq = 0;
   let heartbeat = 0, waitingForPong = false;
   sock.onopen = () => {
     if (socket !== sock) return;
@@ -351,6 +354,7 @@ function connect() {
     connected = false;
     refreshEnabled();
     if (!username) return;
+    if (event.code === 4003) { showAuth("登录已失效，请重新登录。"); return; }
     if (event.code === 4001) {
       showAuth("账号已在其他页面打开；如要接管，请重新登录。");
       return;
@@ -387,6 +391,7 @@ function onMessage(msg: any) {
   switch (msg.t) {
     case "welcome":
       fieldParty.syncClock(msg.now);
+      economyStream = msg.economyStream || "";
       reconnectAttempts = 0;
       bridge.scene?.resetInputSession();
       username = msg.you || msg.name;
@@ -962,7 +967,7 @@ function renderTrade() {
   const top = el("div", "trade-top");
   top.appendChild(el("span", "hint", `交易对象：${t.other}`));
   const cancel = el("button", "btn small danger", "取消交易");
-  cancel.onclick = () => send({ t: "trade", action: "cancel" });
+  cancel.onclick = () => send({ t: "trade", action: "cancel", tradeId: t.id, revision: t.revision });
   top.appendChild(cancel);
   body.appendChild(top);
 
@@ -983,7 +988,7 @@ function renderTrade() {
     const rm = el("button", "btn small", "移除");
     rm.onclick = () => {
       const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
-      send({ t: "trade", action: "offer", items: t.myItems.filter((x: string) => x !== uid), gold: g });
+      send({ t: "trade", action: "offer", tradeId: t.id, revision: t.revision, items: t.myItems.filter((x: string) => x !== uid), gold: g });
     };
     row.appendChild(rm);
     myList.appendChild(row);
@@ -997,7 +1002,7 @@ function renderTrade() {
   up.onclick = () => {
     const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
     if (g > gold) { toast("金币不足", "warn"); return; }
-    send({ t: "trade", action: "offer", items: t.myItems, gold: g });
+    send({ t: "trade", action: "offer", tradeId: t.id, revision: t.revision, items: t.myItems, gold: g });
   };
   goldRow.appendChild(up);
   mine.appendChild(goldRow);
@@ -1013,7 +1018,7 @@ function renderTrade() {
     add.onclick = () => {
       const g = Math.max(0, Math.floor(Number(myGoldInput.value) || 0));
       if (g > gold) { toast("金币不足", "warn"); return; }
-      send({ t: "trade", action: "offer", items: [...t.myItems, inst.uid], gold: g });
+      send({ t: "trade", action: "offer", tradeId: t.id, revision: t.revision, items: [...t.myItems, inst.uid], gold: g });
     };
     row.appendChild(add);
     bag.appendChild(row);
@@ -1041,7 +1046,7 @@ function renderTrade() {
     theirs.appendChild(wait);
   } else {
     const ok = el("button", "btn primary", "锁定并确认交易");
-    ok.onclick = () => send({ t: "trade", action: "confirm" });
+    ok.onclick = () => send({ t: "trade", action: "confirm", tradeId: t.id, revision: t.revision });
     theirs.appendChild(ok);
   }
   theirs.appendChild(el("p", "muted", "修改报价会取消双方确认。对方确认前请核对物品与金币。"));
