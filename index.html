@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>剑与魔法：边境</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23111'/%3E%3Cpath d='M3 13l8-8 2 2-8 8z' fill='%23ffd166'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/src/client/style.css" />
@@ -17,27 +17,45 @@
           <div class="bar mp"><div id="mpFill"></div><span id="mpText"></span></div>
           <div class="gear-mini" id="gearMini"></div>
         </div>
-        <div id="topRight">
-          <span id="goldText">金币 0</span>
-          <span id="onlineText">在线 0</span>
-          <button data-open="help" class="btn small">帮助</button>
-          <button id="logoutBtn" class="btn small">退出</button>
+        <div id="fieldTools" class="touch-only">
+          <button id="chatToggle" class="btn" aria-controls="chatBox" aria-expanded="false">聊天</button>
+          <button id="menuToggle" class="btn" aria-controls="fieldSheet" aria-expanded="false">菜单</button>
         </div>
-        <div id="minimap"><canvas id="minimapCanvas" width="144" height="168"></canvas><div class="mini-title">边境地图</div></div>
+        <div id="fieldSheet">
+          <header class="sheet-head touch-only"><strong>冒险手册</strong><button id="menuClose" class="btn">返回</button></header>
+          <div id="topRight">
+            <span id="goldText">金币 0</span>
+            <span id="onlineText">在线 0</span>
+            <button data-open="help" class="btn small">帮助</button>
+            <button id="logoutBtn" class="btn small">退出</button>
+          </div>
+          <div id="minimap"><canvas id="minimapCanvas" width="144" height="168"></canvas><div class="mini-title">边境地图</div></div>
+          <div id="questHint">目标：探索森林找到火球术，烧开遗迹藤蔓，击败深处的守卫。</div>
+          <div id="partyHud"></div>
+          <div id="dock">
+            <button data-open="inventory" class="btn">背包</button>
+            <button data-open="social" class="btn">社交</button>
+            <button data-open="trade" class="btn">交易</button>
+            <button data-open="market" class="btn">拍卖行</button>
+            <button data-open="bounty" class="btn">悬赏</button>
+            <button data-open="travel" class="btn">传送</button>
+          </div>
+        </div>
         <div id="bossBar" class="hidden"><div class="boss-name">遗迹守卫 · 摩洛克</div><div class="bar boss"><div id="bossFill"></div><span id="bossText"></span></div></div>
-        <div id="questHint">目标：探索森林找到火球术，烧开遗迹藤蔓，击败深处的守卫。</div>
-        <div id="partyHud"></div>
-        <div id="dock">
-          <button data-open="inventory" class="btn">背包</button>
-          <button data-open="social" class="btn">社交</button>
-          <button data-open="trade" class="btn">交易</button>
-          <button data-open="market" class="btn">拍卖行</button>
-          <button data-open="bounty" class="btn">悬赏</button>
-          <button data-open="travel" class="btn">传送</button>
-        </div>
+        <section id="combatTouch" class="touch-only" aria-label="触屏操作">
+          <div id="thumbStick" aria-label="移动摇杆"><span id="thumbCap">移动</span></div>
+          <div id="thumbActions">
+            <button data-action="cast" aria-label="施法">施法<small id="touchSpell"></small></button>
+            <button data-action="dash" aria-label="翻滚">翻滚<small id="touchDash"></small></button>
+            <button data-action="interact">交互</button>
+            <button data-action="attack">攻击</button>
+          </div>
+        </section>
         <div id="chatBox">
+          <header class="sheet-head touch-only"><strong>聊天频道</strong><button id="chatClose" class="btn">返回</button></header>
           <div id="chatLog"></div>
-          <input id="chatInput" maxlength="120" placeholder="回车聊天，/w 玩家名 内容 可私聊" autocomplete="off" />
+          <input id="chatInput" maxlength="120" enterkeyhint="send" placeholder="回车聊天，/w 玩家名 内容 可私聊" autocomplete="off" />
+          <button id="chatSend" class="btn touch-only">发送</button>
         </div>
         <div id="actionBar">
           <div class="action"><b>左键 / J</b><span>攻击</span></div>

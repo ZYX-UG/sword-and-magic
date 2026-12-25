@@ -7,6 +7,7 @@ import {
 import { ITEMS } from "../shared/items";
 import { createTileTextures, createSpriteTextures, paletteIndex } from "./textures";
 import { sfx } from "./audio";
+import { touchLayout } from "./touch";
 
 export interface GameBridge {
   scene: GameScene | null;
@@ -138,6 +139,33 @@ export class GameScene extends Phaser.Scene {
   private aimDot!: Phaser.GameObjects.Ellipse;
   private hurtOverlay!: Phaser.GameObjects.Rectangle;
   private aim = 0;
+  private stickX = 0;
+  private stickY = 0;
+  private facingByTouch = touchLayout.matches;
+  useMouseAim() { this.facingByTouch = false; }
+
+  moveThumb(x: number, y: number, angle: number) {
+    this.stickX = x; this.stickY = y;
+    this.facingByTouch = true; this.aim = angle;
+  }
+  stopThumb() {
+    this.stickX = this.stickY = 0;
+    // requestAnimationFrame may already be suspended on blur/lock.
+    if (bridge.enabled && this.local) bridge.send({ t: "input", keys: this.readKeys(), aim: this.aim });
+  }
+  private readKeys() {
+    const h = this.held, pad = bridge.pad;
+    return {
+      up: h.has("KeyW") || h.has("ArrowUp") || pad.up || this.stickY < 0,
+      down: h.has("KeyS") || h.has("ArrowDown") || pad.down || this.stickY > 0,
+      left: h.has("KeyA") || h.has("ArrowLeft") || pad.left || this.stickX < 0,
+      right: h.has("KeyD") || h.has("ArrowRight") || pad.right || this.stickX > 0,
+    };
+  }
+  queueThumbAction(kind: "attack" | "cast" | "dash" | "interact") {
+    if (bridge.enabled && this.local && !this.local.data.dead)
+      this.actionQueue.add(({ attack: "KeyJ", cast: "KeyQ", dash: "Space", interact: "KeyE" })[kind]);
+  }
   private inputAccum = 0;
   private lastKeySig = "";
   private sentDisabled = false;
@@ -208,6 +236,13 @@ export class GameScene extends Phaser.Scene {
     this.input.mouse?.disableContextMenu();
     this.input.on("pointerdown", (pointer: Phaser.Input.Pointer) => {
       if (!bridge.enabled || !this.local || this.local.data.dead) return;
+      if (pointer.wasTouch && touchLayout.matches) {
+        // Tap the field to face a target without swinging. HUD pointers never aim.
+        const wp = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+        this.aim = Math.atan2(wp.y - this.local.sprite.y, wp.x - this.local.sprite.x);
+        this.facingByTouch = true;
+        return;
+      }
       if (pointer.button === 2) bridge.send({ t: "cast", aim: this.aim });
       else bridge.send({ t: "attack", aim: this.aim });
     });
@@ -216,6 +251,20 @@ export class GameScene extends Phaser.Scene {
     cam.setBounds(0, 0, MAP_W * TILE, MAP_H * TILE);
     cam.setZoom(1.25);
     cam.setBackgroundColor("#0c1118");
+    // Orientation and keyboard resize events can reach Phaser before the
+    // viewport lays out. Observe the final game host, not the old window size.
+    const host = this.game.canvas.parentElement!;
+    const fitTouchViewport = new ResizeObserver(() => {
+      if (!touchLayout.matches) return;
+      const { width, height } = host.getBoundingClientRect();
+      if (width <= 0 || height <= 0) return;
+      if (this.scale.width !== width || this.scale.height !== height)
+        this.scale.setParentSize(width, height);
+      cam.setSize(width, height);
+      this.hurtOverlay.setSize(width, height);
+    });
+    fitTouchViewport.observe(host);
+    this.events.once("shutdown", () => fitTouchViewport.disconnect());
 
     // 应用进入场景前缓存的服务器状态
     this.setOpened(bridge.opened);
@@ -798,7 +847,7 @@ export class GameScene extends Phaser.Scene {
     const local = this.local;
     const rect = this.game.canvas.getBoundingClientRect();
     let aim = this.aim;
-    if (local && rect.width > 0 && rect.height > 0) {
+    if (!this.facingByTouch && local && rect.width > 0 && rect.height > 0) {
       const sx = (bridge.pointer.x - rect.left) * (this.scale.width / rect.width);
       const sy = (bridge.pointer.y - rect.top) * (this.scale.height / rect.height);
       const wp = cam.getWorldPoint(sx, sy);
@@ -807,14 +856,7 @@ export class GameScene extends Phaser.Scene {
     }
 
     // 发送输入
-    const h = this.held;
-    const pad = bridge.pad;
-    const keys = {
-      up: h.has("KeyW") || h.has("ArrowUp") || pad.up,
-      down: h.has("KeyS") || h.has("ArrowDown") || pad.down,
-      left: h.has("KeyA") || h.has("ArrowLeft") || pad.left,
-      right: h.has("KeyD") || h.has("ArrowRight") || pad.right,
-    };
+    const keys = this.readKeys();
     if (local) {
       if (bridge.enabled) {
         this.inputAccum += delta;
@@ -1028,7 +1070,7 @@ export class GameScene extends Phaser.Scene {
       }
     }
     if (hint && local) {
-      this.hint.setText(hint).setPosition(local.sprite.x, local.sprite.y - 44).setVisible(true);
+      this.hint.setText(touchLayout.matches ? hint.replace("按 E", "点「交互」") : hint).setPosition(local.sprite.x, local.sprite.y - 44).setVisible(true);
     } else {
       this.hint.setVisible(false);
     }
