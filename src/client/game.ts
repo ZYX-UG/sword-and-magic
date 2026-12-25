@@ -236,7 +236,13 @@ export class GameScene extends Phaser.Scene {
       !(sp.type === "heal" && v.data.hp >= v.data.maxHp - 0.5));
     const aid = bridge.combatTiming && legal ?
       this.actions.begin(kind, performance.now(), 1000 * (kind === "attack" ? bridge.weaponCd : sp!.cd)) : undefined;
-    if (aid && v) v.actionUntil = this.time.now + (kind === "attack" ? 170 : 220);
+    if (aid && v) {
+      v.actionUntil = this.time.now + (kind === "attack" ? 170 : 220);
+      if (kind === "attack") {
+        const def: any = ITEMS[v.data.w ?? "fist"];
+        this.swingFx(v.sprite.x, v.sprite.y, aim, v.data.w ?? "fist", def?.range ?? 40);
+      } else this.castFx(v.sprite.x, v.sprite.y, aim);
+    }
     bridge.send({ t: kind, aim, ...(aid ? { aid } : {}) });
   }
   private cadence = new InputCadence();
@@ -707,6 +713,36 @@ export class GameScene extends Phaser.Scene {
     this.screenShake(110, 0.006);
   }
 
+  private swingFx(x: number, y: number, aim: number, weapon: string, range?: number) {
+    const def: any = ITEMS[weapon];
+    const color = def?.color ? parseInt(def.color.slice(1), 16) : 0xffffff;
+    const projectileWeapon = def?.projectile === "bolt" || def?.projectile === "arrow";
+    const radius = projectileWeapon ? 40 : Math.min(95, (range ?? 52) * 0.72);
+    const arc = def?.arc ?? 1.3;
+    const g = this.add.graphics({ x, y }).setDepth(4400);
+    g.lineStyle(6, Number.isFinite(color) ? color : 0xffffff, 0.85);
+    g.beginPath();
+    g.arc(0, 0, radius, aim - arc / 2, aim + arc / 2);
+    g.strokePath();
+    g.lineStyle(2, 0xffffff, 0.7);
+    g.beginPath();
+    g.arc(0, 0, radius * 0.72, aim - arc / 2, aim + arc / 2);
+    g.strokePath();
+    this.tweens.add({ targets: g, alpha: 0, duration: 180, onComplete: () => g.destroy() });
+    sfx.play("swing");
+  }
+
+  private castFx(x: number, y: number, aim: number) {
+    this.burst(x + Math.cos(aim) * 18, y - 8 + Math.sin(aim) * 18, 0xff9a3d, 10, 90);
+    sfx.play("cast");
+  }
+
+  // Local cooldown display follows the same press-time ledger as the wind-up.
+  remainingCooldowns() {
+    const now = performance.now();
+    return { dash: Math.max(0, this.nextDashAt - now), spell: this.actions.remaining("cast", now) };
+  }
+
   private putWarning(m: any) {
     const absolute = Number.isFinite(m.startAt) && Number.isFinite(m.hitAt) && m.hitAt > m.startAt;
     if (!Number.isSafeInteger(m.id)) return;
@@ -744,24 +780,10 @@ export class GameScene extends Phaser.Scene {
     try {
       switch (m.kind) {
         case "swing": {
+          if (predicted) break; // local wind-up already drew the swing
           const swinger = this.players.get(m.user);
-          if (swinger && !predicted) swinger.actionUntil = this.time.now + 170;
-          const def: any = ITEMS[m.weapon];
-          const color = def?.color ? parseInt(def.color.slice(1), 16) : 0xffffff;
-          const projectileWeapon = def?.projectile === "bolt" || def?.projectile === "arrow";
-          const radius = projectileWeapon ? 40 : Math.min(95, (m.range ?? 52) * 0.72);
-          const arc = def?.arc ?? 1.3;
-          const g = this.add.graphics({ x: m.x, y: m.y }).setDepth(4400);
-          g.lineStyle(6, Number.isFinite(color) ? color : 0xffffff, 0.85);
-          g.beginPath();
-          g.arc(0, 0, radius, m.aim - arc / 2, m.aim + arc / 2);
-          g.strokePath();
-          g.lineStyle(2, 0xffffff, 0.7);
-          g.beginPath();
-          g.arc(0, 0, radius * 0.72, m.aim - arc / 2, m.aim + arc / 2);
-          g.strokePath();
-          this.tweens.add({ targets: g, alpha: 0, duration: 180, onComplete: () => g.destroy() });
-          sfx.play("swing");
+          if (swinger) swinger.actionUntil = this.time.now + 170;
+          this.swingFx(m.x, m.y, m.aim, m.weapon, m.range);
           break;
         }
         case "hit": {
@@ -858,10 +880,10 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "cast": {
+          if (predicted) break; // local wind-up already played the cast cue
           const caster = this.players.get(m.user);
-          if (caster && !predicted) caster.actionUntil = this.time.now + 220;
-          this.burst(m.x + Math.cos(m.aim) * 18, m.y - 8 + Math.sin(m.aim) * 18, 0xff9a3d, 10, 90);
-          sfx.play("cast");
+          if (caster) caster.actionUntil = this.time.now + 220;
+          this.castFx(m.x, m.y, m.aim);
           break;
         }
         case "fireball": {

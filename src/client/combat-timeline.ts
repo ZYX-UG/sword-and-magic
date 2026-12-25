@@ -120,5 +120,8 @@ export class ActionLedger {
     if(!p||p.kind!==kind) return undefined;
     this.pending.delete(id); return p.at;
   }
+  remaining(kind:ActionKind, at:number) {
+    return Math.max(0, this.available[kind]-at);
+  }
 }
 export const combatClock = new ServerTimeline();

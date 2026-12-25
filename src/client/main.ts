@@ -404,7 +404,7 @@ function connect() {
         if (waitingForPong) { sock.close(4000, "heartbeat timeout"); return; }
         waitingForPong = true; pingAt = performance.now();
         sock.send('{"t":"ping"}'); // exact auto-response pair; does not wake a parked world
-      }, 45_000);
+      }, 8_000);
     }
     if (msg.t === "s" || msg.t === "sd") {
       const state = receiver.read(msg);
@@ -632,7 +632,9 @@ function updateHud() {
   fieldParty.guide(step, brief);
   if (touchLayout.matches) hint = hint.replace("按 E", "点「交互」").replace("（Q / 右键）", "（点「施法」）");
   if ($("questHint").textContent !== hint) $("questHint").textContent = hint;
-  drawMinimap();
+  // Snapshots arrive at 20 Hz while moving; a 10 Hz minimap is visually identical and much cheaper on phones.
+  const miniNow = performance.now();
+  if (miniNow - lastMinimapAt >= 100) { lastMinimapAt = miniNow; drawMinimap(); }
 }
 
 const MINI_COLORS: Record<number, string> = {
@@ -643,6 +645,7 @@ const MINI_COLORS: Record<number, string> = {
 
 let mapGround: HTMLCanvasElement | undefined;
 let mapGroundKey = "";
+let lastMinimapAt = 0;
 function drawMinimap() {
   if (touchLayout.matches && fieldPanel !== "menu") return;
   const cv = document.getElementById("minimapCanvas") as HTMLCanvasElement | null;
@@ -717,8 +720,9 @@ function renderGearMini() {
 
 function updateCooldowns() {
   const now = Date.now();
-  const d = Math.max(0, dashReadyAt - now);
-  const s = Math.max(0, spellReadyAt - now);
+  const live = bridge.combatTiming ? bridge.scene?.remainingCooldowns() : undefined;
+  const d = live ? live.dash : Math.max(0, dashReadyAt - now);
+  const s = live ? live.spell : Math.max(0, spellReadyAt - now);
   if (touchLayout.matches) {
     const mark = (id: string, ms: number) => {
       const label = ms > 0 ? (ms / 1000).toFixed(1) + "s" : "";
