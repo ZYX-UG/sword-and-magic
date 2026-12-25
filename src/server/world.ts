@@ -1,5 +1,6 @@
 import { sequenced, type EconomyOp } from "../shared/economy-command";
 import { lane, MessageBudget } from "./socket-policy";
+import { SnapshotStream } from "./snapshot-stream";
 import { DurableObject } from "cloudflare:workers";
 import { neutral, mask, TICK_MS, MOVE_LEASE_MS, STILL_MS, SAVE_MS, WATCHDOG_MS } from "../shared/cadence";
 import {
@@ -230,7 +231,7 @@ interface Trade {
   confirmB: boolean;
 }
 
-interface SocketInfo { username: string; tokenHash: string; expiresAt: number; stream: string; aim?: number }
+interface SocketInfo { snap?: 1; username: string; tokenHash: string; expiresAt: number; stream: string; aim?: number }
 interface KillCredit {
   name: string; gold: number; items: ItemInstance[]; firstBoss?: string; bountyIndex?: number;
 }
@@ -261,6 +262,7 @@ export class World extends DurableObject {
   private quietSince = 0;
   private lastStep = 0;
   private lastSnapshot = "";
+  private snapshots = new SnapshotStream();
   private sockets = new WeakMap<WebSocket, SocketInfo>();
   private budgets = new WeakMap<P, MessageBudget>();
   private saved = new WeakMap<P, string>();
@@ -422,7 +424,8 @@ export class World extends DurableObject {
       "SELECT username, expires_at FROM sessions WHERE token_hash=?", tokenHash).toArray();
     if (!row || row.expires_at <= Date.now()) return new Response("unauthorized", { status: 401 });
     const name = row.username;
-    const info: SocketInfo = { username: name, expiresAt: row.expires_at, tokenHash, stream: crypto.randomUUID() };
+    const delta = url.searchParams.get("snap") === "1";
+    const info: SocketInfo = { ...(delta ? { snap:1 } : {}), username: name, expiresAt: row.expires_at, tokenHash, stream: crypto.randomUUID() };
 
     // Consent belongs to the two live views, not just two account names. An
     // account opened in another tab (including a legacy client) must re-consent.
@@ -469,7 +472,7 @@ export class World extends DurableObject {
     this.sendRaw(server, this.syncPayload(p));
     this.sendRaw(server, { t: "marketList", listings: this.marketList(), sales: this.marketSales() });
     this.sendRaw(server, { t: "arenaList", board: this.arenaLeaderboard() });
-    this.sendRaw(server, this.snapshotPayload(Date.now()));
+    this.snapshots.initial(server, this.snapshotPayload(Date.now()), delta);
     this.broadcastOnline();
     await this.wakeClock(Date.now());
     return new Response(null, { status: 101, webSocket: client });
@@ -571,6 +574,18 @@ export class World extends DurableObject {
       // Old tabs may repeat a neutral input 10x/s; do not wake a settled world for it.
       if (msg.t === "input" && !mask(p.keys) && !msg.keys?.up && !msg.keys?.down &&
           !msg.keys?.left && !msg.keys?.right && (!Number.isFinite(msg.aim) || msg.aim === p.aim)) return;
+      // Authenticated read-only repair, once per socket; independent of the
+      // game's action lanes and does not wake simulation/DB maintenance.
+      if (msg.t === "snapshotFull") {
+        if (att?.snap === 1) {
+          // Change only this connection's existing attachment. No SQL write;
+          // if the DO hibernates, a downgraded connection stays downgraded.
+          delete att.snap;
+          ws.serializeAttachment(att);
+          this.snapshots.recover(ws, () => this.snapshotPayload(now));
+        }
+        return;
+      }
       const category = lane(msg.t, msg.action);
       if (!category || !att) return;
       // Always accept the first real stop, even after an excessive movement burst.
@@ -908,7 +923,11 @@ export class World extends DurableObject {
     const key = JSON.stringify({ ...snap, now: 0 });
     if (this.lastSnapshot === key) return;
     this.lastSnapshot = key;
-    this.broadcast(snap);
+    const peers = this.ctx.getWebSockets().flatMap(ws => {
+      const att = this.authorized(ws);
+      return att ? [{ ws, delta:att.snap === 1 }] : [];
+    });
+    this.snapshots.changed(snap, peers, key.length);
   }
 
   private snapshotPayload(now: number) {
@@ -937,7 +956,7 @@ export class World extends DurableObject {
       // A late join/reconnect receives persistent warnings, not stale bursts or damage.
       ...(this.telegraphs.length ? { warnings: this.telegraphs.map(({id, enemyId, skill,x,y,radius,arc,aim,startAt,hitAt}) =>
         ({id, enemy:enemyId, skill,x,y,radius,arc,aim,startAt,hitAt})) } : {}),
-      flags: this.flags,
+      flags: { ...this.flags }, // immutable previous wire baseline
     };
   }
 

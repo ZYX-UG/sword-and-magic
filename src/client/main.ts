@@ -1,3 +1,4 @@
+import { SnapshotReceiver, NEED_FULL } from "../shared/snapshot-wire";
 import { sequenced } from "../shared/economy-command";
 import "./style.css";
 import Phaser from "phaser";
@@ -342,8 +343,9 @@ function connect() {
   if (!username) return;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const sock = new WebSocket(`${proto}//${location.host}/ws?practice=1`);
+  const sock = new WebSocket(`${proto}//${location.host}/ws?practice=1&snap=1`);
   socket = sock; economyStream = ""; economySeq = 0;
+  const receiver = new SnapshotReceiver();
   const dialingAt = performance.now();
   let heartbeat = 0, waitingForPong = false, pingAt = 0;
   sock.onopen = () => {
@@ -386,8 +388,6 @@ function connect() {
       combatClock.reset(); combatClock.roundTrip(performance.now()-dialingAt,true);
       bridge.combatTiming = msg.combatTiming === 1;
     }
-    if ((msg.t === "welcome" || msg.t === "s") && Number.isFinite(msg.now))
-      combatClock.observe(msg.now,performance.now());
     if (msg.t === "welcome" && msg.heartbeat && !heartbeat) {
       heartbeat = window.setInterval(() => {
         if (document.hidden || sock.readyState !== WebSocket.OPEN) { waitingForPong = false; return; }
@@ -396,6 +396,15 @@ function connect() {
         sock.send('{"t":"ping"}'); // exact auto-response pair; does not wake a parked world
       }, 45_000);
     }
+    if (msg.t === "s" || msg.t === "sd") {
+      const state = receiver.read(msg);
+      if (state === NEED_FULL) { if (sock.readyState === WebSocket.OPEN) sock.send('{"t":"snapshotFull"}'); return; }
+      if (!state) return;
+      msg = state;
+    }
+    // Both legacy fulls and successfully reconstructed deltas feed the authoritative clock.
+    if ((msg.t === "welcome" || msg.t === "s") && Number.isFinite(msg.now))
+      combatClock.observe(msg.now,performance.now());
     onMessage(msg);
   };
 }

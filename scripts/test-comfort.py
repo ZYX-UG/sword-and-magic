@@ -37,7 +37,7 @@ with sync_playwright() as pw:
  for sign in [1,-1,1,-1,1,-1]:
   touch("touchMove",[dict(stick,x=stick["x"]+34*sign)]);p.wait_for_timeout(500)
  touch("touchEnd",[]);metrics=p.evaluate("endCounts()")
- frames=sorted(metrics['raf']); print("HUD_BENCH",json.dumps(dict(version="old" if old else "candidate",changedNodes=metrics["hud"],snapshots=sum(z['t']=='s' for z in rx[n0:]),inputs=sum(z['t']=='input' for z in tx[m0:]),rafP95ms=round(frames[int(.95*(len(frames)-1))],2))),flush=True)
+ frames=sorted(metrics['raf']); print("HUD_BENCH",json.dumps(dict(version="old" if old else "candidate",changedNodes=metrics["hud"],snapshots=sum(z['t'] in ('s','sd') for z in rx[n0:]),inputs=sum(z['t']=='input' for z in tx[m0:]),rafP95ms=round(frames[int(.95*(len(frames)-1))],2))),flush=True)
  if old:b.close();sys.exit(0)
  menu(p,"help");expect(p.locator("#comfortPanel")).to_be_visible()
  for setting,px in [('compact','44px'),('normal','48px'),('large','56px')]:
