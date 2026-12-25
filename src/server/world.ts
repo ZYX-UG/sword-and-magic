@@ -1122,6 +1122,7 @@ export class World extends DurableObject {
           name: p.name, x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
           hp: Math.round(p.hp), maxHp: p.stats.maxHp, mp: Math.round(p.mp), maxMp: p.stats.maxMp,
           aim: Math.round(p.aim * 100) / 100, dead: p.dead, w: w?.id ?? null,
+          nd: Math.max(0, Math.round(p.nextDash - now)),
         };
       }),
       enemies: this.enemies.map((e) => ({
@@ -2159,7 +2160,7 @@ export class World extends DurableObject {
     p.invulnUntil = Math.max(p.invulnUntil, now + 240);
     p.nextDash = now + 1000;
     this.combatEdge(p, now);
-    this.broadcast({ t: "fx", kind: "dash", user: p.name, x: p.x, y: p.y, aim: Math.atan2(p.dashY, p.dashX) });
+    this.broadcast({ t: "fx", kind: "dash", user: p.name, x: p.x, y: p.y, aim: Math.atan2(p.dashY, p.dashX), at: now });
   }
 
   private tryInteract(p: P, now: number) {

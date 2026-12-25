@@ -41,7 +41,7 @@ npm run test:smoke         # 联机冒烟测试（默认测 http://127.0.0.1:878
 npm run test:world         # 独立的本地五人、休眠/重连/存档恢复回归
 ```
 
-运行 `node scripts/test-walk.mjs && node scripts/test-stride.mjs`（Node 24+）可验证预测的有界性、转向、松手、碰撞、断包回退与特殊动作锁。
+运行 `node scripts/test-walk.mjs && node scripts/test-stride.mjs && node scripts/test-dash.mjs`（Node 24+）可验证行走/翻滚本地预测的有界性、转向、松手、碰撞、断包回退与特殊动作锁。
 
 可选触屏验收（仅本地）：安装 Python Playwright 和 Chromium，启动本地服后运行 `python3 scripts/test-touch.py`。
 横竖屏实测、双指输入和截图写入 `.tmp/touch/`；可用 `CHROMIUM` 指定浏览器、`GAME_URL` 指定回环端口。
@@ -51,6 +51,8 @@ npm run test:world         # 独立的本地五人、休眠/重连/存档恢复�
 弱网入口验收见[登录页加载与复现](docs/login-entry.md)：先用原账号登录，再下载游戏。加载失败可重试，不需要重新注册。
 
 ## 版本记录
+
+**v0.6.4 翻滚预测**：按下空格立即本地预测翻滚位移，服务端确认与结束快照到达后再平滑交接，不再等服务端往返；实测 700ms 延迟下 220ms 已到达预测落点。详见[翻滚预测与边界](docs/dash-preview.md)。
 
 **v0.6.3 弱网移动**：键盘、屏幕方向键与触屏摇杆统一使用有界行走预测；放宽未确认首步与已确认重放上限，覆盖数百毫秒的快照延迟，长时间失联仍会停止并回弹。详见[弱网对照与边界](docs/sustained-walk.md)。
 

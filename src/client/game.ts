@@ -11,6 +11,7 @@ import { sfx } from "./audio";
 import { touchLayout } from "./touch";
 import { WalkPreview } from "./walk-preview";
 import { WalkReplay, MAX_SPAN_MS } from "./walk-replay";
+import { DashPreview, DASH_COOLDOWN_MS, DASH_MS } from "./dash-preview";
 import { combatClock, RemoteTrack, ActionLedger, type ActionKind } from "./combat-timeline";
 import { shakeFactor } from "./comfort";
 import { motionDiag } from "./motion-diagnostics";
@@ -162,6 +163,9 @@ export class GameScene extends Phaser.Scene {
   private stickY = 0;
   private walkPreview = new WalkPreview();
   private replay = new WalkReplay();
+  private dash = new DashPreview();
+  private nextDashAt = 0;
+  private nextGhostAt = 0;
   private lastLocalServerTime = 0;
   private actions = new ActionLedger();
   private suspendWalk(now: number, ms = 0) {
@@ -171,6 +175,34 @@ export class GameScene extends Phaser.Scene {
   private stand = (x: number, y: number) => canStand(x, y, 9, bridge.flags);
   private facingByTouch = touchLayout.matches;
   useMouseAim() { this.facingByTouch = false; }
+
+  private cancelDash() {
+    this.dash.cancel();
+    this.local?.sprite.setScale(1, 1);
+  }
+
+  private dashGhost(v: PlayerView) {
+    try {
+      const g = this.add.image(v.sprite.x, v.sprite.y, v.sprite.texture.key)
+        .setOrigin(0.5, 0.82).setDepth(v.sprite.depth - 1).setAlpha(0.34).setTint(0x9fe8ff)
+        .setScale(v.sprite.scaleX, v.sprite.scaleY);
+      this.tweens.add({ targets: g, alpha: 0, duration: 160, ease: "Quad.easeOut", onComplete: () => g.destroy() });
+    } catch { /* trail is cosmetic only */ }
+  }
+
+  private startLocalDash(v: PlayerView, keys: MoveKeys, aim: number, now: number) {
+    const walk = mask(keys);
+    let dx = (walk & 8 ? 1 : 0) - (walk & 4 ? 1 : 0);
+    let dy = (walk & 2 ? 1 : 0) - (walk & 1 ? 1 : 0);
+    if (!dx && !dy) { dx = Math.cos(aim); dy = Math.sin(aim); }
+    this.dash.begin(v.sprite, dx, dy, now);
+    this.nextDashAt = now + DASH_COOLDOWN_MS;
+    this.nextGhostAt = now + 30;
+    this.suspendWalk(now, DASH_MS);
+    this.burst(v.sprite.x, v.sprite.y - 6, 0x9fe8ff, 8, 70);
+    sfx.play("dash");
+    bridge.send({ t: "dash", aim });
+  }
 
   moveThumb(x: number, y: number, angle: number) {
     this.stickX = x; this.stickY = y;
@@ -211,7 +243,7 @@ export class GameScene extends Phaser.Scene {
   resetInputSession() {
     this.actions.reset(); this.telegraphs.clear();
     for (const views of [this.players, this.enemies, this.projectiles]) for (const v of views.values()) v.track.reset();
-    this.cadence.reset(); this.replay.reset(); this.lastLocalServerTime = 0; this.suspendWalk(performance.now(), 100); }
+    this.cancelDash(); this.cadence.reset(); this.replay.reset(); this.lastLocalServerTime = 0; this.suspendWalk(performance.now(), 100); }
   private sendInput(keys: MoveKeys, aim: number) {
     const now = performance.now();
     if (this.cadence.take(keys, aim, now)) {
@@ -264,6 +296,7 @@ export class GameScene extends Phaser.Scene {
     this.telegraphs.clear();
     this.openedSeen = new Set();
     this.local = undefined;
+    this.dash.cancel(); this.nextDashAt = 0; this.nextGhostAt = 0;
 
     createTileTextures(this);
     createSpriteTextures(this);
@@ -524,17 +557,26 @@ export class GameScene extends Phaser.Scene {
       if (isLocal) {
         const t = performance.now();
         this.walkPreview.snapshot(t);
-        this.replay.sample(ps.q, ps.mt, s.now, t);
-        const move = Math.hypot(ps.x - v.tx, ps.y - v.ty);
-        const elapsed = Math.max(0, Math.min(MAX_SPAN_MS, s.now - this.lastLocalServerTime));
-        this.lastLocalServerTime = s.now;
-        // A long packet gap can contain more than 44px of ordinary walking.
-        // Explicit blink/respawn FX still invalidate replay immediately.
-        const jump = move > 44 && (!ps.q || move > bridge.walkSpeed * elapsed / 1000 + 5);
-        if (wasDead !== !!ps.dead || jump) {
-          this.suspendWalk(t, 220);
-          v.sprite.setPosition(ps.x, ps.y);
+        if (this.dash.isActive && !ps.dead) {
+          // Mid-roll snapshots are behind the local prediction; they keep the
+          // stream marked alive but cannot move or sample the sprite.
+          this.dash.observeSnapshot(s.now, t);
+        } else {
+          if (this.dash.isActive) this.cancelDash();
+          this.replay.sample(ps.q, ps.mt, s.now, t);
+          const move = Math.hypot(ps.x - v.tx, ps.y - v.ty);
+          const elapsed = Math.max(0, Math.min(MAX_SPAN_MS, s.now - this.lastLocalServerTime));
+          // A long packet gap can contain more than 44px of ordinary walking.
+          // Explicit blink/respawn FX still invalidate replay immediately.
+          const jump = move > 44 && (!ps.q || move > bridge.walkSpeed * elapsed / 1000 + 5);
+          if (wasDead !== !!ps.dead || jump) {
+            this.suspendWalk(t, 220);
+            v.sprite.setPosition(ps.x, ps.y);
+          }
         }
+        this.lastLocalServerTime = s.now;
+        const nd = Number(ps.nd);
+        if (Number.isFinite(nd) && nd >= 0) this.nextDashAt = Math.max(this.nextDashAt, t + nd);
       }
       if (!isLocal) v.track.add(s.now, ps.x, ps.y, wasDead !== !!ps.dead);
       if (ps.hp < v.prevHp && !ps.dead) v.hurtUntil = this.time.now + 160;
@@ -614,6 +656,7 @@ export class GameScene extends Phaser.Scene {
   }
 
   respawn(x: number, y: number) {
+    this.cancelDash();
     this.suspendWalk(performance.now(), 220);
     const v = this.local;
     if (!v) return;
@@ -697,6 +740,7 @@ export class GameScene extends Phaser.Scene {
         v.track.reset(); v.sprite.setPosition(m.x2,m.y2); v.tx=m.x2; v.ty=m.y2;
       }
     }
+    if (m.user === localName && (m.kind === "travel" || m.kind === "blink" || m.kind === "respawn")) this.cancelDash();
     try {
       switch (m.kind) {
         case "swing": {
@@ -853,9 +897,12 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "dash": {
-          if (m.user === localName) this.suspendWalk(performance.now(), 250);
-          this.burst(m.x, m.y - 6, 0x9fe8ff, 8, 70);
-          sfx.play("dash");
+          if (m.user === localName) {
+            this.dash.ack(Number(m.at));
+          } else {
+            this.burst(m.x, m.y - 6, 0x9fe8ff, 8, 70);
+            sfx.play("dash");
+          }
           break;
         }
         case "nova": {
@@ -986,7 +1033,10 @@ export class GameScene extends Phaser.Scene {
         if (!local.data.dead) {
           if (this.actionQueue.has("KeyJ")) this.requestAction("attack", aim);
           if (this.actionQueue.has("KeyQ")) this.requestAction("cast", aim);
-          if (this.actionQueue.has("Space")) { this.suspendWalk(performance.now(), 220); bridge.send({ t: "dash", aim }); }
+          if (this.actionQueue.has("Space")) {
+            const perf = performance.now();
+            if (!this.dash.isActive && perf >= this.nextDashAt) this.startLocalDash(local, keys, aim, perf);
+          }
           if (this.actionQueue.has("KeyE")) bridge.send({ t: "interact" });
         }
       } else if (!this.sentDisabled) {
@@ -1002,12 +1052,29 @@ export class GameScene extends Phaser.Scene {
     // 平滑玩家
     for (const v of this.players.values()) {
       const isLocal = v === this.local;
-      if (isLocal && Math.hypot(v.tx - v.sprite.x, v.ty - v.sprite.y) > 240) {
+      const perf = performance.now();
+      let dashing = false;
+      if (isLocal && this.dash.isActive) {
+        if (this.dash.done(perf)) {
+          this.cancelDash();
+          this.suspendWalk(perf, 0);
+        } else {
+          this.dash.step(v.sprite, mask(keys), bridge.walkSpeed, perf, this.stand);
+          if (this.dash.readyToHandoff()) {
+            const snap = bridge.snapshot;
+            const ps = (snap?.players || []).find((p: any) => p.name === bridge.localName);
+            this.cancelDash();
+            this.suspendWalk(perf, 0);
+            if (ps && Number.isFinite(snap?.now)) this.replay.sample(ps.q, ps.mt, snap.now, perf);
+          } else dashing = true;
+        }
+      }
+      if (isLocal && !dashing && Math.hypot(v.tx - v.sprite.x, v.ty - v.sprite.y) > 240) {
         v.sprite.setPosition(v.tx, v.ty);
       }
       const f = 1 - Math.exp(-dt * (isLocal ? 20 : 12));
       let preview = false;
-      if (isLocal && bridge.enabled && !v.data.dead) {
+      if (isLocal && !dashing && bridge.enabled && !v.data.dead) {
         const frameAt = performance.now();
         const replayed = this.replay.step(v.sprite, v.tx, v.ty, bridge.walkSpeed, dt, frameAt, this.stand);
         // Keyboard, on-screen D-pad and joystick share the same predicted
@@ -1018,7 +1085,7 @@ export class GameScene extends Phaser.Scene {
         preview = this.walkPreview.step(v.sprite, v.tx, v.ty, dx, dy,
           bridge.walkSpeed, dt, frameAt, this.stand, replayed);
       }
-      if (!preview && (isLocal || !v.track.draw(v.sprite, renderAt))) {
+      if (!preview && !dashing && (isLocal || !v.track.draw(v.sprite, renderAt))) {
         v.sprite.x += (v.tx - v.sprite.x) * f;
         v.sprite.y += (v.ty - v.sprite.y) * f;
       }
@@ -1050,6 +1117,14 @@ export class GameScene extends Phaser.Scene {
         v.ring.setPosition(v.sprite.x, v.sprite.y + 2);
         v.ring.setDepth(v.sprite.depth + 1);
         v.ring.setVisible(!v.data.dead);
+      }
+      if (isLocal) {
+        const rolling = this.dash.rolling(perf);
+        v.sprite.setScale(rolling ? 1.16 : 1, rolling ? 0.84 : 1);
+        if (rolling && perf >= this.nextGhostAt) {
+          this.nextGhostAt = perf + 42;
+          this.dashGhost(v);
+        }
       }
     }
 
