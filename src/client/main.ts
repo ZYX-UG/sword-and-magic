@@ -829,6 +829,8 @@ function renderTravel() {
 function renderInventory() {
   if (currentModal !== "inventory") return;
   const body = $("modalBody");
+  // Keep the bag where the player was scrolled; sync-driven re-renders (enhance/equip) must not jump to the top.
+  const bagScroll = body.querySelector<HTMLElement>(".bag-list")?.scrollTop ?? 0;
   body.innerHTML = "";
   const st = stats || deriveStats(inventory, equipped);
   const wrap = el("div", "inv-grid");
@@ -929,6 +931,7 @@ function renderInventory() {
   right.appendChild(bag);
   wrap.appendChild(right);
   body.appendChild(wrap);
+  body.querySelector<HTMLElement>(".bag-list")!.scrollTop = bagScroll;
 }
 
 function renderSocial() {
