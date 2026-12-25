@@ -41,16 +41,21 @@ export class WalkPreview {
     // an unbounded extrapolation if the connection is silent.
     const cap = Math.min(24, speed * MAX_LEAD_MS / 1000);
     const distance = Math.hypot(p.x - tx, p.y - ty);
-    if (distance > cap + 12) {
-      this.suspend(now, 120);
-      return false; // authoritative displacement takes precedence
+    const bounded: Stand = (x, y) => (x - tx) ** 2 + (y - ty) ** 2 <= cap * cap + 1e-8 && stand(x, y);
+    if (distance > cap + 1e-6) {
+      // A fresh anchor can move the entire circle. Rebuild the nearest
+      // legal preview from the authoritative foot, never through geometry.
+      const x = tx + (p.x - tx) * cap / distance, y = ty + (p.y - ty) * cap / distance;
+      p.x = tx; p.y = ty;
+      if (distance > cap + 12) { this.suspend(now, 120); return true; }
+      walkTo(p, x, y, bounded);
     }
     if (!moving) {
       // Don't run backwards toward a pre-release snapshot while STOP travels.
       if (now - this.stopped < 105) return true;
       if (now - this.stopped > 400) return false;
       const f = 1 - Math.exp(-dt * 18);
-      walkTo(p, p.x + (tx - p.x) * f, p.y + (ty - p.y) * f, stand);
+      walkTo(p, p.x + (tx - p.x) * f, p.y + (ty - p.y) * f, bounded);
       return true;
     }
     const step = speed * Math.min(dt, 0.05) / Math.hypot(dx, dy);
@@ -60,7 +65,9 @@ export class WalkPreview {
       x = tx + (x - tx) * cap / lead;
       y = ty + (y - ty) * cap / lead;
     }
-    walkTo(p, x, y, stand);
+    // Validate each accepted axis, not just the proposed endpoint: a wall
+    // can reject its inward component while allowing its outward component.
+    walkTo(p, x, y, bounded);
     return true;
   }
 }
