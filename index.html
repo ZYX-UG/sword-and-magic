@@ -87,6 +87,10 @@ html.entry-stalled .entry-failed { display: inline; }
           <button id="chatToggle" class="btn" aria-controls="chatBox" aria-expanded="false">聊天</button>
           <button id="menuToggle" class="btn" aria-controls="fieldSheet" aria-expanded="false">菜单</button>
         </div>
+        <div id="fieldGuide" hidden>
+          <button id="guideFold" class="btn" type="button" aria-expanded="true" aria-controls="guideLine">新手指引</button>
+          <span id="guideLine"></span>
+        </div>
         <div id="fieldSheet">
           <header class="sheet-head touch-only"><strong>冒险手册</strong><button id="menuClose" class="btn">返回</button></header>
           <div id="topRight">
@@ -95,7 +99,10 @@ html.entry-stalled .entry-failed { display: inline; }
             <button data-open="help" class="btn small">帮助</button>
             <button id="logoutBtn" class="btn small">退出</button>
           </div>
-          <div id="minimap"><canvas id="minimapCanvas" width="144" height="168"></canvas><div class="mini-title">边境地图</div></div>
+          <div id="minimap"><canvas id="minimapCanvas" width="144" height="168"></canvas><div class="mini-title">边境地图</div><div id="partyMapTools" hidden>
+            <div class="mark-buttons"><button id="markGather" class="btn" type="button" aria-pressed="false">◇ 集合</button><button id="markDanger" class="btn" type="button" aria-pressed="false">△ 危险</button></div>
+            <div id="markPick" hidden><span>点地图选择位置</span><button id="markSelf" class="btn" type="button">标在脚下</button><button id="markCancel" class="btn" type="button">取消</button></div>
+          </div></div>
           <div id="questHint">目标：探索森林找到火球术，烧开遗迹藤蔓，击败深处的守卫。</div>
           <div id="partyHud"></div>
           <div id="dock">
@@ -119,6 +126,7 @@ html.entry-stalled .entry-failed { display: inline; }
         </section>
         <div id="chatBox">
           <header class="sheet-head touch-only"><strong>聊天频道</strong><button id="chatClose" class="btn">返回</button></header>
+          <div id="chatChannels" aria-label="发送频道"><span>发送至</span><button class="btn" id="channelWorld" type="button" aria-pressed="true">世界</button><button class="btn" id="channelParty" type="button" aria-pressed="false" disabled>队伍</button></div>
           <div id="chatLog"></div>
           <input id="chatInput" maxlength="120" enterkeyhint="send" placeholder="回车聊天，/w 玩家名 内容 可私聊" autocomplete="off" />
           <button id="chatSend" class="btn touch-only">发送</button>
