@@ -2,8 +2,10 @@
 type XY = { x: number; y: number };
 type Stand = (x: number, y: number) => boolean;
 
-const MAX_LEAD_MS = 150;
-const STALE_MS = 450;
+// First movement after an idle state is unconfirmed until its ack arrives.
+// Allow a typical high-latency round trip instead of freezing after a fixed small distance.
+const MAX_LEAD_MS = 550;
+const STALE_MS = 650;
 
 // Same 9px collision footprint / axis order as world.tryMovePlayer. Use
 // short substeps as even a late frame must not jump through a corner.
@@ -41,7 +43,7 @@ export class WalkPreview {
     if (handledByReplay) return true;
     // A parked world need not send idle snapshots. Permit a short start, not
     // an unbounded extrapolation if the connection is silent.
-    const cap = Math.min(24, speed * MAX_LEAD_MS / 1000);
+    const cap = speed * MAX_LEAD_MS / 1000;
     const distance = Math.hypot(p.x - tx, p.y - ty);
     const bounded: Stand = (x, y) => (x - tx) ** 2 + (y - ty) ** 2 <= cap * cap + 1e-8 && stand(x, y);
     if (now - Math.max(this.started, this.received) > STALE_MS) {

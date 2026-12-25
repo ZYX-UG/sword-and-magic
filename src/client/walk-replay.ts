@@ -4,9 +4,12 @@ import { walkTo } from "./walk-preview";
 type XY = { x: number; y: number };
 type Stand = (x: number, y: number) => boolean;
 type Edge = { q: number; at: number; mask: number };
-const MAX_SPAN = 850;       // includes both one-way delays, jitter and frame phase
-const MAX_SILENCE = 500;   // never keep advancing a lost connection
-const MAX_RADIUS = 128;
+// Presentation-only bounds. They cover measured cross-border round trips and
+// bursts of delayed snapshots (~750ms on the backup entry), then stop:
+// a lost connection must never keep advancing forever.
+export const MAX_SPAN_MS = 1400; // round trip + snapshot stall + frame phase
+export const MAX_SILENCE_MS = 1000; // stop advancing 1s after the last snapshot
+export const MAX_RADIUS = 420; // spatial guard; normal walk speeds use the full window
 
 function travel(p: XY, bits: number, distance: number, stand: Stand) {
   const dx = +(!!(bits & 8)) - +(!!(bits & 4)), dy = +(!!(bits & 2)) - +(!!(bits & 1));
@@ -54,16 +57,16 @@ export class WalkReplay {
     const i = this.edges.findIndex(e => e.q === a.q);
     if (i < 0) return false;
     const ack = this.edges[i];
-    // Unconfirmed starts from an idle world keep the old <=24px preview.
+    // Unconfirmed starts from an idle world are handled by the bounded WalkPreview lead.
     if (!ack.mask && latest.mask) return false;
     // Idle unrelated actors keep their original interpolation path.
     if (!ack.mask && !latest.mask && (now - latest.at > 1200 || !this.lastBits && this.lastFrame === -Infinity)) return false;
 
-    const radius = Math.min(MAX_RADIUS, speed * MAX_SPAN / 1000);
+    const radius = Math.min(MAX_RADIUS, speed * MAX_SPAN_MS / 1000);
     const inRange: Stand = (x, y) =>
       (x - tx) ** 2 + (y - ty) ** 2 <= radius * radius + 1e-8 && stand(x, y);
     const target = { x: tx, y: ty };
-    const end = Math.min(now, a.sourceAt + MAX_SPAN, a.received + MAX_SILENCE);
+    const end = Math.min(now, a.sourceAt + MAX_SPAN_MS, a.received + MAX_SILENCE_MS);
     let start = a.sourceAt, bits = ack.mask;
     for (let j = i + 1; j < this.edges.length; j++) {
       const e = this.edges[j];

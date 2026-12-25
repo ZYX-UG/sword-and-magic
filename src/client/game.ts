@@ -10,7 +10,7 @@ import { InputCadence, mask, neutral, type MoveKeys } from "../shared/cadence";
 import { sfx } from "./audio";
 import { touchLayout } from "./touch";
 import { WalkPreview } from "./walk-preview";
-import { WalkReplay } from "./walk-replay";
+import { WalkReplay, MAX_SPAN_MS } from "./walk-replay";
 import { combatClock, RemoteTrack, ActionLedger, type ActionKind } from "./combat-timeline";
 import { shakeFactor } from "./comfort";
 import { motionDiag } from "./motion-diagnostics";
@@ -215,7 +215,7 @@ export class GameScene extends Phaser.Scene {
   private sendInput(keys: MoveKeys, aim: number) {
     const now = performance.now();
     if (this.cadence.take(keys, aim, now)) {
-      const q = touchLayout.matches && this.facingByTouch ? this.replay.sent(mask(keys), now) : undefined;
+      const q = this.replay.sent(mask(keys), now);
       bridge.send({ t: "input", keys, aim, q });
     }
   }
@@ -526,12 +526,12 @@ export class GameScene extends Phaser.Scene {
         this.walkPreview.snapshot(t);
         this.replay.sample(ps.q, ps.mt, s.now, t);
         const move = Math.hypot(ps.x - v.tx, ps.y - v.ty);
-        const elapsed = Math.max(0, Math.min(850, s.now - this.lastLocalServerTime));
+        const elapsed = Math.max(0, Math.min(MAX_SPAN_MS, s.now - this.lastLocalServerTime));
         this.lastLocalServerTime = s.now;
         // A long packet gap can contain more than 44px of ordinary walking.
         // Explicit blink/respawn FX still invalidate replay immediately.
         const jump = move > 44 && (!ps.q || move > bridge.walkSpeed * elapsed / 1000 + 5);
-        if (touchLayout.matches && this.facingByTouch && (wasDead !== !!ps.dead || jump)) {
+        if (wasDead !== !!ps.dead || jump) {
           this.suspendWalk(t, 220);
           v.sprite.setPosition(ps.x, ps.y);
         }
@@ -837,7 +837,7 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "blink": {
-          if (m.user === localName && this.local && this.facingByTouch && touchLayout.matches) {
+          if (m.user === localName && this.local) {
             this.suspendWalk(performance.now(), 220);
             this.local.sprite.setPosition(m.x2, m.y2); this.local.tx = m.x2; this.local.ty = m.y2;
           }
@@ -1007,10 +1007,15 @@ export class GameScene extends Phaser.Scene {
       }
       const f = 1 - Math.exp(-dt * (isLocal ? 20 : 12));
       let preview = false;
-      if (isLocal && bridge.enabled && !v.data.dead && this.facingByTouch && touchLayout.matches && !this.held.size) {
+      if (isLocal && bridge.enabled && !v.data.dead) {
         const frameAt = performance.now();
         const replayed = this.replay.step(v.sprite, v.tx, v.ty, bridge.walkSpeed, dt, frameAt, this.stand);
-        preview = this.walkPreview.step(v.sprite, v.tx, v.ty, this.stickX, this.stickY,
+        // Keyboard, on-screen D-pad and joystick share the same predicted
+        // direction mask; movement is still decided by the server.
+        const walk = mask(keys);
+        const dx = (walk & 8 ? 1 : 0) - (walk & 4 ? 1 : 0);
+        const dy = (walk & 2 ? 1 : 0) - (walk & 1 ? 1 : 0);
+        preview = this.walkPreview.step(v.sprite, v.tx, v.ty, dx, dy,
           bridge.walkSpeed, dt, frameAt, this.stand, replayed);
       }
       if (!preview && (isLocal || !v.track.draw(v.sprite, renderAt))) {
