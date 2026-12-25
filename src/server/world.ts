@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { neutral, mask, TICK_MS, MOVE_LEASE_MS, STILL_MS, SAVE_MS, WATCHDOG_MS } from "../shared/cadence";
 import {
   MAP, MAP_W, MAP_H, TILE, T, SPAWN_POS, SHRINE_POS, CHEST_POS, ENEMY_SPAWNS,
   VINE_TILES, CRACK_TILE, canStand, isSolidAt, tileAt, inVillage, inArena, inBossRoom, inBossArea,
@@ -66,6 +67,7 @@ interface P extends PlayerData {
   dashY: number;
   aim: number;
   keys: { up: boolean; down: boolean; left: boolean; right: boolean };
+  inputUntil: number;
   duelWith: string | null;
   tradeId: string | null;
   partyId: string | null;
@@ -232,7 +234,11 @@ export class World extends DurableObject {
   private enemies: Enemy[] = [];
   private projectiles: Projectile[] = [];
   private flags: WorldFlags = defaultFlags();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private quietSince = 0;
   private lastStep = 0;
+  private lastSnapshot = "";
+  private saved = new WeakMap<P, string>();
   private lastSaveSweep = 0;
   private lastMarketSweep = 0;
   private lastCleanup = 0;
@@ -253,6 +259,8 @@ export class World extends DurableObject {
     sql.exec(`CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS players (username TEXT PRIMARY KEY, data TEXT NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS market (id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT NOT NULL, uid TEXT NOT NULL, item_id TEXT NOT NULL, price INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, inst TEXT NOT NULL DEFAULT '{}')`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS market_expiry ON market(expires_at)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires_at)`);
     try { sql.exec(`ALTER TABLE market ADD COLUMN inst TEXT NOT NULL DEFAULT '{}'`); } catch { /* column already exists */ }
     sql.exec(`CREATE TABLE IF NOT EXISTS market_sales (id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT NOT NULL, buyer TEXT NOT NULL, item_id TEXT NOT NULL, price INTEGER NOT NULL, income INTEGER NOT NULL, q INTEGER NOT NULL DEFAULT 0, plus INTEGER NOT NULL DEFAULT 0, affixes TEXT NOT NULL DEFAULT '[]', at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
@@ -269,6 +277,15 @@ export class World extends DurableObject {
       console.error("load flags failed", errMsg(e));
     }
     this.initEnemies();
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"t":"ping"}', '{"t":"pong"}'));
+    // A hibernated socket is not a new login. Restore every peer, not just the sender.
+    for (const ws of ctx.getWebSockets()) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const a = ws.deserializeAttachment() as { username?: string; aim?: number } | null;
+      if (!a?.username) continue;
+      const p = this.getPlayer(a.username);
+      if (p && Number.isFinite(a.aim)) p.aim = a.aim!;
+    }
   }
 
   // ---------- auth RPC (called by Worker) ----------
@@ -326,7 +343,7 @@ export class World extends DurableObject {
     return {
       x: SPAWN_POS.x, y: SPAWN_POS.y, inventory, equipped, gold: 30, opened: [],
       checkpoint: { x: SHRINE_POS.x, y: SHRINE_POS.y }, bossKills: 0,
-      bossClears: [], waygates: ["village"], arenaRating: 1000, arenaWins: 0, arenaLosses: 0,
+      bossClears: [], waygates: ["village"], bounty: makeBounty(0), arenaRating: 1000, arenaWins: 0, arenaLosses: 0,
     };
   }
 
@@ -362,9 +379,10 @@ export class World extends DurableObject {
       try { server.close(1011, "no player"); } catch { /* ignore */ }
       return new Response(null, { status: 101, webSocket: client });
     }
+    p.keys = neutral(); p.inputUntil = 0;
     const flags = this.flags;
     this.sendRaw(server, {
-      t: "welcome", you: name, now: Date.now(), flags, opened: p.opened,
+      t: "welcome", heartbeat: true, you: name, now: Date.now(), flags, opened: p.opened,
       inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
       stats: p.stats, checkpoint: p.checkpoint, bossKills: p.bossKills,
       bossClears: p.bossClears, waygates: p.waygates,
@@ -374,25 +392,89 @@ export class World extends DurableObject {
     this.sendRaw(server, { t: "arenaList", board: this.arenaLeaderboard() });
     this.sendRaw(server, this.snapshotPayload(Date.now()));
     this.broadcastOnline();
-    // 只要有玩家在线，就用 alarm 驱动 20Hz 游戏循环
-    await this.ctx.storage.setAlarm(Date.now() + 50);
+    await this.wakeClock(Date.now());
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  async alarm(): Promise<void> {
-    try {
-      this.step(Date.now());
-    } catch (e) {
-      console.error("alarm step error", errMsg(e));
+  // Timers are best-effort, instance-local, never the durable source of truth.
+  // A real alarm independently checks/re-arms the active world every 30 s.
+  private startTimer(now: number) {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.lastStep = now;
+    this.timer = setInterval(() => {
+      try {
+        const at = Date.now();
+        this.step(at);
+        if (at - this.quietSince >= STILL_MS && this.canPark(at)) this.park(at);
+      } catch (e) { console.error("world tick", errMsg(e)); }
+    }, TICK_MS);
+  }
+
+  private async wakeClock(now: number) {
+    this.quietSince = now;
+    if (this.timer !== null) return;
+    this.startTimer(now);
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > now + WATCHDOG_MS) await this.ctx.storage.setAlarm(now + WATCHDOG_MS);
+  }
+
+  // Only park a fully reconstructible, settled village. A stationary player in
+  // PvE/PvP is still a live target. Never hibernate transient party/trade/combat.
+  private canPark(now: number) {
+    if (this.projectiles.length || this.telegraphs.length || this.parties.size || this.trades.size ||
+        this.partyInvites.size || this.tradeReqs.size || this.duelInvites.size) return false;
+    for (const p of this.players.values()) {
+      if (!inVillage(p.x, p.y) || mask(p.keys) || p.dead || p.duelWith || p.partyId || p.tradeId ||
+          p.hp !== p.stats.maxHp || p.mp !== p.stats.maxMp ||
+          Math.max(p.invulnUntil, p.nextSpell, p.nextAttack, p.nextDash, p.dashUntil) > now) return false;
     }
-    if (this.players.size > 0) {
-      try { await this.ctx.storage.setAlarm(Date.now() + 50); } catch (e) { console.error("alarm schedule error", errMsg(e)); }
+    return this.enemies.every(e => !e.dead && !e.summonedBy && !e.engaged && !e.bossScaled &&
+      e.hp === e.maxHp && e.shield === e.maxShield && Math.hypot(e.x - e.homeX, e.y - e.homeY) <= 6 &&
+      Math.abs(e.kx) <= 1 && Math.abs(e.ky) <= 1 && ![...e.damagers.values()].some(t => now - t < 30_000) &&
+      Math.max(e.stunUntil, e.slowUntil, e.nextAttack, e.castUntil, e.nextSummonAt) <= now);
+  }
+
+  private park(now: number) {
+    for (const p of this.players.values()) if (!this.savePlayer(p)) return;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const a = ws.deserializeAttachment() as { username?: string; aim?: number } | null;
+      const p = a?.username && this.players.get(a.username);
+      if (p && p.aim !== (a.aim ?? 0)) ws.serializeAttachment({ username: p.name, aim: p.aim });
+    }
+    // Their normal return-home threshold is 6px. All loot credit/cooldowns have
+    // expired and every player is in the village. Publish the final resting pose.
+    this.initEnemies();
+    this.broadcastSnapshot(now);
+    this.stopTimer();
+  }
+
+  private stopTimer() {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+    this.lastStep = 0;
+  }
+
+  async alarm(): Promise<void> {
+    if (!this.players.size) return; // at most one trailing wake after the last disconnect
+    const now = Date.now();
+    this.maintenance(now, true);
+    if (this.timer !== null || !this.canPark(now)) {
+      // Also replaces a stale callback after a delayed/interrupted runtime event.
+      this.startTimer(now);
+      await this.ctx.storage.setAlarm(now + WATCHDOG_MS);
+    } else {
+      // Hibernation keeps sockets connected. Only durable work still due is a
+      // market expiry; session validity is always checked on use, never by timer.
+      const [{ due }] = this.ctx.storage.sql.exec<{ due: number | null }>(
+        "SELECT MIN(expires_at) AS due FROM market").toArray();
+      if (due !== null) await this.ctx.storage.setAlarm(Math.max(now + TICK_MS, due));
     }
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
-      if (typeof message !== "string" || message.length > 16384) return;
+      if (ws.readyState !== WebSocket.OPEN || typeof message !== "string" || message.length > 16384) return;
       const att = ws.deserializeAttachment?.() as { username?: string } | null;
       const name = att?.username;
       if (!name) return;
@@ -402,8 +484,11 @@ export class World extends DurableObject {
       try { msg = JSON.parse(message); } catch { return; }
       if (!msg || typeof msg.t !== "string") return;
       const now = Date.now();
+      // Old tabs may repeat a neutral input 10x/s; do not wake a settled world for it.
+      if (msg.t === "input" && !mask(p.keys) && !msg.keys?.up && !msg.keys?.down &&
+          !msg.keys?.left && !msg.keys?.right && (!Number.isFinite(msg.aim) || msg.aim === p.aim)) return;
       this.handleMessage(p, msg, now);
-      this.step(now);
+      await this.wakeClock(now);
     } catch (e) {
       console.error("ws message error", errMsg(e));
     }
@@ -424,7 +509,7 @@ export class World extends DurableObject {
     const name = att?.username;
     if (!name) return;
     const stillOpen = this.ctx.getWebSockets().some((w) => {
-      if (w === ws) return false;
+      if (w === ws || w.readyState !== WebSocket.OPEN) return false;
       const a = w.deserializeAttachment?.() as { username?: string } | null;
       return a?.username === name;
     });
@@ -439,6 +524,8 @@ export class World extends DurableObject {
       if (p.partyId) this.removeFromParty(p);
       this.savePlayer(p);
       this.players.delete(name);
+      if (!this.players.size) { this.stopTimer(); this.lastSnapshot = ""; }
+      else this.broadcastSnapshot(Date.now());
     }
     for (const [target, inv] of [...this.partyInvites]) if (target === name || inv.from === name) this.partyInvites.delete(target);
     for (const [target, inv] of [...this.tradeReqs]) if (target === name || inv.from === name) this.tradeReqs.delete(target);
@@ -504,13 +591,15 @@ export class World extends DurableObject {
       data.x = SPAWN_POS.x;
       data.y = SPAWN_POS.y;
     }
-    return {
+    const p: P = {
       ...data, name, hp: stats.maxHp, mp: stats.maxMp, stats,
       dead: false, respawnAt: 0, invulnUntil: 0, nextAttack: 0, nextSpell: 0, nextDash: 0,
       dashUntil: 0, dashX: 0, dashY: 0, aim: 0,
       keys: { up: false, down: false, left: false, right: false },
-      duelWith: null, tradeId: null, partyId: null,
+      inputUntil: 0, duelWith: null, tradeId: null, partyId: null,
     };
+    this.saved.set(p, String(rows[0].data));
+    return p;
   }
 
   private normalizeData(data: PlayerData) {
@@ -551,19 +640,21 @@ export class World extends DurableObject {
 
   private savePlayer(p: P) {
     try {
-      this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO players (username, data) VALUES (?,?)`,
-        p.name,
-        JSON.stringify({
-          x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
-          inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
-          opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
-          bossClears: p.bossClears, waygates: p.waygates,
-          arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
-        } satisfies PlayerData),
-      );
+      const data = JSON.stringify({
+        x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10,
+        inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
+        opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
+        bossClears: p.bossClears, waygates: p.waygates, bounty: p.bounty,
+        arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
+      } satisfies PlayerData);
+      if (data !== this.saved.get(p)) {
+        this.ctx.storage.sql.exec(`UPDATE players SET data=? WHERE username=?`, data, p.name);
+        this.saved.set(p, data);
+      }
+      return true;
     } catch (e) {
       console.error("savePlayer failed", errMsg(e));
+      return false;
     }
   }
 
@@ -644,11 +735,16 @@ export class World extends DurableObject {
     for (const [target, inv] of [...this.partyInvites]) if (now - inv.at > 30000) this.partyInvites.delete(target);
     for (const [target, inv] of [...this.tradeReqs]) if (now - inv.at > 30000) this.tradeReqs.delete(target);
     for (const [target, inv] of [...this.duelInvites]) if (now - inv.at > 30000) this.duelInvites.delete(target);
-    if (now - this.lastSaveSweep > 10000) {
+    this.maintenance(now);
+    this.broadcastSnapshot(now);
+  }
+
+  private maintenance(now: number, alarmDue = false) {
+    if (now - this.lastSaveSweep >= SAVE_MS) {
       this.lastSaveSweep = now;
       for (const p of this.players.values()) this.savePlayer(p);
     }
-    if (now - this.lastMarketSweep > 30000) {
+    if (alarmDue || now - this.lastMarketSweep >= 30000) {
       this.lastMarketSweep = now;
       if (this.expireMarket(now) > 0) this.broadcastMarket();
     }
@@ -656,9 +752,15 @@ export class World extends DurableObject {
       this.lastCleanup = now;
       try { this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE expires_at < ?`, now); } catch { /* ignore */ }
     }
+  }
+
+  private broadcastSnapshot(now: number) {
     const snap = this.snapshotPayload(now);
+    // Ignore the clock field when comparing. Always send a full initial state on join.
+    const key = JSON.stringify({ ...snap, now: 0 });
+    if (this.lastSnapshot === key) return;
+    this.lastSnapshot = key;
     this.broadcast(snap);
-    void dt;
   }
 
   private snapshotPayload(now: number) {
@@ -695,6 +797,8 @@ export class World extends DurableObject {
       }
       // 决斗中进入安全区则中止
       if (p.duelWith && inVillage(p.x, p.y)) this.cancelDuel(p, "进入了安全区");
+      // A suspended browser must not leave movement held indefinitely.
+      if (p.inputUntil && now >= p.inputUntil) { p.keys = neutral(); p.inputUntil = 0; }
       // 移动
       if (now < p.dashUntil) {
         this.tryMovePlayer(p, p.dashX * 520 * dt, p.dashY * 520 * dt, 9);
@@ -886,6 +990,9 @@ export class World extends DurableObject {
         }
       }
     }
+    // Summons never respawn. Remove their finished entities instead of retaining
+    // one more corpse in every subsequent full snapshot on a long-lived world.
+    if (this.enemies.some(e => e.summonedBy && e.dead)) this.enemies = this.enemies.filter(e => !e.summonedBy || !e.dead);
     // 简单分离，避免怪物完全重叠
     for (let i = 0; i < this.enemies.length; i++) {
       const a = this.enemies[i];
@@ -1446,6 +1553,7 @@ export class World extends DurableObject {
       case "input": {
         const k = msg.keys || {};
         p.keys = { up: !!k.up, down: !!k.down, left: !!k.left, right: !!k.right };
+        p.inputUntil = mask(p.keys) ? now + MOVE_LEASE_MS : 0;
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
         break;
       }

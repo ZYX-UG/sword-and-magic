@@ -6,6 +6,7 @@ import {
 } from "../shared/map";
 import { ITEMS } from "../shared/items";
 import { createTileTextures, createSpriteTextures, paletteIndex } from "./textures";
+import { InputCadence, neutral, type MoveKeys } from "../shared/cadence";
 import { sfx } from "./audio";
 import { touchLayout } from "./touch";
 
@@ -151,7 +152,7 @@ export class GameScene extends Phaser.Scene {
   stopThumb() {
     this.stickX = this.stickY = 0;
     // requestAnimationFrame may already be suspended on blur/lock.
-    if (bridge.enabled && this.local) bridge.send({ t: "input", keys: this.readKeys(), aim: this.aim });
+    if (bridge.enabled && this.local) this.sendInput(this.readKeys(), this.aim);
   }
   private readKeys() {
     const h = this.held, pad = bridge.pad;
@@ -166,8 +167,12 @@ export class GameScene extends Phaser.Scene {
     if (bridge.enabled && this.local && !this.local.data.dead)
       this.actionQueue.add(({ attack: "KeyJ", cast: "KeyQ", dash: "Space", interact: "KeyE" })[kind]);
   }
-  private inputAccum = 0;
-  private lastKeySig = "";
+  private cadence = new InputCadence();
+  resetInputSession() { this.cadence.reset(); }
+  private sendInput(keys: MoveKeys, aim: number) {
+    if (this.cadence.take(keys, aim, performance.now())) bridge.send({ t: "input", keys, aim });
+  }
+  private onHidden = () => { if (document.hidden) this.clearKeys(); };
   private sentDisabled = false;
   private openedSeen = new Set<string>();
 
@@ -193,6 +198,9 @@ export class GameScene extends Phaser.Scene {
   private clearKeys = () => {
     this.held.clear();
     this.actionQueue.clear();
+    this.stickX = this.stickY = 0;
+    Object.assign(bridge.pad, neutral());
+    if (bridge.enabled && this.local) this.sendInput(neutral(), this.aim);
   };
 
   create() {
@@ -227,10 +235,14 @@ export class GameScene extends Phaser.Scene {
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("keyup", this.onKeyUp);
     window.addEventListener("blur", this.clearKeys);
+    document.addEventListener("visibilitychange", this.onHidden);
+    window.addEventListener("pagehide", this.clearKeys);
     this.events.once("shutdown", () => {
       window.removeEventListener("keydown", this.onKeyDown);
       window.removeEventListener("keyup", this.onKeyUp);
       window.removeEventListener("blur", this.clearKeys);
+      document.removeEventListener("visibilitychange", this.onHidden);
+      window.removeEventListener("pagehide", this.clearKeys);
       this.clearKeys();
     });
     this.input.mouse?.disableContextMenu();
@@ -859,15 +871,8 @@ export class GameScene extends Phaser.Scene {
     const keys = this.readKeys();
     if (local) {
       if (bridge.enabled) {
-        this.inputAccum += delta;
-        // 键盘按下时立刻发送，避免等 100ms 才起步
-        const sig = `${+keys.up}${+keys.down}${+keys.left}${+keys.right}|${aim.toFixed(2)}`;
-        if (this.inputAccum >= 100 || sig !== this.lastKeySig) {
-          bridge.send({ t: "input", keys, aim });
-          this.inputAccum = 0;
-          this.lastKeySig = sig;
-          this.sentDisabled = false;
-        }
+        this.sendInput(keys, aim);
+        this.sentDisabled = false;
         if (!local.data.dead) {
           if (this.actionQueue.has("KeyJ")) bridge.send({ t: "attack", aim });
           if (this.actionQueue.has("KeyQ")) bridge.send({ t: "cast", aim });
@@ -875,10 +880,10 @@ export class GameScene extends Phaser.Scene {
           if (this.actionQueue.has("KeyE")) bridge.send({ t: "interact" });
         }
       } else if (!this.sentDisabled) {
-        bridge.send({ t: "input", keys: { up: false, down: false, left: false, right: false }, aim });
+        this.clearKeys();
+        this.sendInput(neutral(), aim);
         this.sentDisabled = true;
-        this.inputAccum = 0;
-        this.lastKeySig = "";
+        this.cadence.reset();
       }
     }
     this.actionQueue.clear();
