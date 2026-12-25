@@ -12,6 +12,7 @@ import { touchLayout } from "./touch";
 import { WalkPreview } from "./walk-preview";
 import { WalkReplay } from "./walk-replay";
 import { combatClock, RemoteTrack, ActionLedger, type ActionKind } from "./combat-timeline";
+import { shakeFactor } from "./comfort";
 import { motionDiag } from "./motion-diagnostics";
 
 export interface GameBridge {
@@ -98,6 +99,7 @@ interface TelegraphView {
   startAt?: number;
 }
 
+const WARNING_STROKES = [[4,0x252b35],[2,0xfff1d7]] as const;
 const AFFIX_NAMES: Record<string, string> = { berserk: "狂暴", shield: "壁垒", summoner: "唤群" };
 export const ENEMY_NAMES: Record<string, string> = {
   slime: "森林史莱姆", skeleton: "遗迹骷髅兵", troll: "森林巨魔", boss: "遗迹守卫·摩洛克",
@@ -651,10 +653,15 @@ export class GameScene extends Phaser.Scene {
     });
   }
 
+  private screenShake(ms:number,power:number) {
+    const factor=shakeFactor();
+    if (factor > 0) this.cameras.main.shake(ms, power * factor);
+  }
+
   private hurtFlash() {
     this.hurtOverlay.setAlpha(1);
     this.tweens.add({ targets: this.hurtOverlay, alpha: 0, duration: 260, ease: "Quad.easeOut" });
-    this.cameras.main.shake(110, 0.006);
+    this.screenShake(110, 0.006);
   }
 
   private putWarning(m: any) {
@@ -745,7 +752,7 @@ export class GameScene extends Phaser.Scene {
             if (m.boss) {
               this.burst(m.x, m.y, 0xff6a3d, 40, 260);
               this.burst(m.x, m.y, 0xffd166, 24, 160);
-              this.cameras.main.shake(320, 0.012);
+              this.screenShake(320, 0.012);
               sfx.play("bossDeath");
             } else {
               const heavy = m.etype === "troll" || m.etype === "wolf";
@@ -787,7 +794,7 @@ export class GameScene extends Phaser.Scene {
         case "bossPhase": {
           this.burst(m.x, m.y - 16, 0xff6a3d, 36, 240);
           this.burst(m.x, m.y - 16, 0xffd166, 18, 150);
-          this.cameras.main.shake(300, 0.011);
+          this.screenShake(300, 0.011);
           sfx.play("nova");
           break;
         }
@@ -817,7 +824,7 @@ export class GameScene extends Phaser.Scene {
           this.burst(m.x, m.y, 0xff7b2d, 26, 190);
           this.burst(m.x, m.y, 0xffe08a, 12, 110);
           const d = Math.hypot((this.local?.sprite.x ?? -9999) - m.x, (this.local?.sprite.y ?? -9999) - m.y);
-          if (d < 260) this.cameras.main.shake(140, 0.007);
+          if (d < 260) this.screenShake(140, 0.007);
           sfx.play("fireball");
           break;
         }
@@ -859,7 +866,7 @@ export class GameScene extends Phaser.Scene {
           g.strokeCircle(0, 0, 8);
           this.tweens.add({ targets: g, scale: 7.2, alpha: 0, duration: 380, ease: "Cubic.easeOut", onComplete: () => g.destroy() });
           const d = Math.hypot((this.local?.sprite.x ?? -9999) - m.x, (this.local?.sprite.y ?? -9999) - m.y);
-          if (d < 320) this.cameras.main.shake(180, 0.008);
+          if (d < 320) this.screenShake(180, 0.008);
           sfx.play("nova");
           break;
         }
@@ -867,7 +874,7 @@ export class GameScene extends Phaser.Scene {
           const col = m.gate === "vines" ? 0xff9b3d : m.gate === "mireGate" ? 0x8fe36b : 0x8fdcff;
           this.burst(m.x, m.y, col, 34, 220);
           this.burst(m.x, m.y, 0xffe08a, 14, 120);
-          this.cameras.main.shake(260, 0.01);
+          this.screenShake(260, 0.01);
           sfx.play("gate");
           break;
         }
@@ -1133,6 +1140,14 @@ export class GameScene extends Phaser.Scene {
         tg.beginPath(); tg.arc(t.x, t.y, t.radius, a0, a1); tg.strokePath();
         tg.lineStyle(2, 0xffe6d6, 0.7);
         tg.beginPath(); tg.arc(t.x, t.y, Math.max(6, t.radius * remaining), a0, a1); tg.strokePath();
+        // An outlined, directional chevron identifies breath even in grayscale.
+        const x=t.x+Math.cos(t.aim)*t.radius*.48, y=t.y+Math.sin(t.aim)*t.radius*.48;
+        const vx=Math.cos(t.aim), vy=Math.sin(t.aim);
+        for (const [width,ink] of WARNING_STROKES) {
+          tg.lineStyle(width,ink,1);
+          tg.lineBetween(x-vx*6-vy*6,y-vy*6+vx*6,x+vx*4,y+vy*4);
+          tg.lineBetween(x+vx*4,y+vy*4,x-vx*6+vy*6,y-vy*6-vx*6);
+        }
       } else {
         tg.fillStyle(color, 0.12 + 0.1 * progress);
         tg.fillCircle(t.x, t.y, t.radius);
@@ -1142,6 +1157,10 @@ export class GameScene extends Phaser.Scene {
         tg.strokeCircle(t.x, t.y, t.radius);
         tg.lineStyle(2, 0xffe6d6, 0.7);
         tg.strokeCircle(t.x, t.y, Math.max(4, t.radius * remaining));
+        // Center cross = radial slam. Never replace the true radius/timing.
+        for (const [width,ink] of WARNING_STROKES) {
+          tg.lineStyle(width,ink,1); tg.lineBetween(t.x-5,t.y-5,t.x+5,t.y+5); tg.lineBetween(t.x+5,t.y-5,t.x-5,t.y+5);
+        }
       }
     }
 

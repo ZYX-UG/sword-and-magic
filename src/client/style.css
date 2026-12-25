@@ -285,3 +285,33 @@
   #minimap.mark-picking ~ :is(#questHint,#partyHud) { display:none }
   #minimap.mark-picking canvas { width:144px; height:168px }
 }
+
+.comfort-card { padding:8px 10px; border:1px solid #3d5865; border-radius:8px; background:#111f2c }
+.comfort-card h3 { margin-top:0 }
+.comfort-row { display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-top:5px }
+.comfort-row span { min-width:60px; font-size:12px; color:#bdd1da }
+.comfort-row .btn[aria-pressed="true"] { background:#1b3c3c; border-color:#86d0ad; color:#c7ffdb }
+@media (pointer:coarse) {
+ #hud[data-thumb-size="large"] {--act:56px;--attack:70px;--stick:clamp(108px,31vmin,134px)}
+ #hud[data-thumb-size="compact"] {--act:44px;--attack:52px;--stick:clamp(86px,24vmin,104px)}
+ #hud[data-thumb-height="raised"] {--lift:clamp(12px,6vmin,28px)}
+ #thumbActions {grid-template-columns:var(--act,48px) var(--attack,60px);grid-template-rows:var(--act,48px) var(--attack,60px)}
+ #thumbActions button {width:var(--act,48px);height:var(--act,48px)}
+ #thumbActions [data-action="attack"] {width:var(--attack,60px);height:var(--attack,60px)}
+ #thumbStick {width:var(--stick,clamp(96px,28vmin,122px))}
+ #thumbActions,#thumbStick {bottom:calc(var(--bottom) + var(--lift,0px))}
+ #hud[data-stick-side="right"] #thumbStick {right:var(--right);left:auto}
+ #hud[data-stick-side="right"] #thumbActions {left:var(--left);right:auto}
+ #hud[data-thumb-size="large"] #toasts, #hud[data-thumb-height="raised"] #toasts {bottom:calc(var(--bottom) + var(--lift,0px) + 140px)}
+}
+
+@media (max-width:420px) and (pointer:coarse) {
+ .comfort-row {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+ .comfort-row span {grid-column:1/-1;margin-top:3px}
+ .comfort-row .btn {min-width:0;padding:5px 2px}
+}
+
+/* Keep both the guide and the actual boss bar visible for a new player visiting a cleared world. */
+@media (pointer:coarse) {
+  #hud.with-boss #fieldGuide:not([hidden]) {top:calc(var(--top) + 96px)}
+}

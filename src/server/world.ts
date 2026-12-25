@@ -76,6 +76,7 @@ interface P extends PlayerData {
   moveAt?: number;
   nextPartyMark?: number;
   duelWith: string | null;
+  practiceWith?: string; // ephemeral, mutual, never stored
   tradeId: string | null;
   partyId: string | null;
 }
@@ -272,7 +273,7 @@ export class World extends DurableObject {
   private partyInvites = new Map<string, { from: string; partyId: string; at: number }>();
   private tradeReqs = new Map<string, { from: string; at: number }>();
   private trades = new Map<string, Trade>();
-  private duelInvites = new Map<string, { from: string; at: number }>();
+  private duelInvites = new Map<string, { from: string; at: number; practice: boolean; ref: number; fromStream?:string; toStream?:string }>();
   private seq = 1;
   private projSeq = 1;
 
@@ -423,6 +424,17 @@ export class World extends DurableObject {
     const name = row.username;
     const info: SocketInfo = { username: name, expiresAt: row.expires_at, tokenHash, stream: crypto.randomUUID() };
 
+    // Consent belongs to the two live views, not just two account names. An
+    // account opened in another tab (including a legacy client) must re-consent.
+    const previous = this.players.get(name);
+    if (previous?.practiceWith) this.cancelDuel(previous, "切换连接");
+    for (const [target, inv] of this.duelInvites) {
+      if (inv.practice && (target === name || inv.from === name)) {
+        this.duelInvites.delete(target);
+        this.sendTo(target, { t:"practiceCancel", ref:inv.ref });
+        this.toast(target === name ? inv.from : target, "对方切换连接，友好切磋邀请已取消");
+      }
+    }
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -433,7 +445,7 @@ export class World extends DurableObject {
         try { old.close(4001, "在其他页面登录"); } catch { /* ignore */ }
       }
     }
-    this.ctx.acceptWebSocket(server);
+    this.ctx.acceptWebSocket(server, url.searchParams.get("practice") === "1" ? ["practice-v1"] : []);
     server.serializeAttachment(info); this.sockets.set(server, info);
 
     let p: P | null = null;
@@ -449,7 +461,7 @@ export class World extends DurableObject {
     p.keys = neutral(); p.inputUntil = 0; p.moveQ = p.moveAt = undefined;
     const flags = this.flags;
     this.sendRaw(server, {
-      t: "welcome", combatTiming: 1, heartbeat: true, economyStream: info.stream, you: name, now: Date.now(), flags, opened: p.opened,
+      t: "welcome", practiceDuels: true, combatTiming: 1, heartbeat: true, economyStream: info.stream, you: name, now: Date.now(), flags, opened: p.opened,
       inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
       stats: p.stats, checkpoint: p.checkpoint, bossKills: p.bossKills,
       bossClears: p.bossClears, waygates: p.waygates,
@@ -621,7 +633,10 @@ export class World extends DurableObject {
     }
     for (const [target, inv] of [...this.partyInvites]) if (target === name || inv.from === name) this.partyInvites.delete(target);
     for (const [target, inv] of [...this.tradeReqs]) if (target === name || inv.from === name) this.tradeReqs.delete(target);
-    for (const [target, inv] of [...this.duelInvites]) if (target === name || inv.from === name) this.duelInvites.delete(target);
+    for (const [target, inv] of this.duelInvites) if (target === name || inv.from === name) {
+      this.duelInvites.delete(target);
+      if (inv.practice && target !== name) this.sendTo(target, {t:"practiceCancel",ref:inv.ref});
+    }
     this.broadcastOnline();
   }
 
@@ -863,7 +878,10 @@ export class World extends DurableObject {
     // 邀请过期
     for (const [target, inv] of [...this.partyInvites]) if (now - inv.at > 30000) this.partyInvites.delete(target);
     for (const [target, inv] of [...this.tradeReqs]) if (now - inv.at > 30000) this.tradeReqs.delete(target);
-    for (const [target, inv] of [...this.duelInvites]) if (now - inv.at > 30000) this.duelInvites.delete(target);
+    for (const [target, inv] of this.duelInvites) if (now - inv.at > 30000) {
+      this.duelInvites.delete(target);
+      if (inv.practice) this.sendTo(target, {t:"practiceCancel",ref:inv.ref});
+    }
     this.maintenance(now);
     this.broadcastSnapshot(now);
   }
@@ -945,6 +963,7 @@ export class World extends DurableObject {
           this.tryMovePlayer(p, dx * p.stats.speed * dt, dy * p.stats.speed * dt, 9);
         }
       }
+      if (p.practiceWith && inArena(p.x, p.y)) this.cancelDuel(p, "进入了计分竞技场");
       // 法力与村庄恢复
       p.mp = Math.min(p.stats.maxMp, p.mp + p.stats.manaRegen * dt);
       if (inVillage(p.x, p.y)) {
@@ -990,10 +1009,15 @@ export class World extends DurableObject {
     const killer = killerName ? this.players.get(killerName) : undefined;
     if (p.duelWith) {
       const other = this.players.get(p.duelWith);
-      if (other) other.duelWith = null;
-      p.duelWith = null;
-      this.broadcastToast(`${p.name} 倒下了！${killer?.name ?? other?.name ?? "对手"} 赢得决斗。`);
-      if (killer && killer !== p) this.applyArenaResult(killer, p);
+      const practice = p.practiceWith === p.duelWith;
+      if (other) { other.duelWith = null; other.practiceWith = undefined; }
+      p.duelWith = null; p.practiceWith = undefined;
+      if (practice) {
+        this.broadcastToast(pvp && other && killer === other ? `${other.name} 在友好切磋中取胜（不计分）` : `${p.name} 倒下，切磋结束（不计分）`);
+      } else {
+        this.broadcastToast(`${p.name} 倒下了！${killer?.name ?? other?.name ?? "对手"} 赢得决斗。`);
+        if (killer && killer !== p) this.applyArenaResult(killer, p);
+      }
     } else if (pvp && killer) {
       this.broadcastToast(`${killer.name} 在战斗中击败了 ${p.name}。`);
       if (inArena(killer.x, killer.y) && inArena(p.x, p.y)) this.applyArenaResult(killer, p);
@@ -2542,40 +2566,65 @@ export class World extends DurableObject {
 
   private cancelDuel(p: P, reason: string) {
     const other = p.duelWith ? this.players.get(p.duelWith) : null;
-    if (other) other.duelWith = null;
-    p.duelWith = null;
-    this.broadcastToast(`决斗中止：${p.name} ${reason}`);
+    const label = p.practiceWith ? "友好切磋（不计分）" : "决斗";
+    if (other) { other.duelWith = null; other.practiceWith = undefined; }
+    p.duelWith = null; p.practiceWith = undefined;
+    this.broadcastToast(`${label}中止：${p.name} ${reason}`);
+  }
+
+  private practiceStream(name:string):string|undefined {
+    for (const ws of this.ctx.getWebSockets("practice-v1")) {
+      const info=this.authorized(ws);
+      if(info?.username===name)return info.stream;
+    }
   }
 
   private handleDuel(p: P, msg: any, now: number) {
     const action = String(msg.action || "");
-    if (action === "request") {
+    if (action === "request" || action === "requestPractice") {
+      const practice = action === "requestPractice";
       const target = this.players.get(String(msg.target || ""));
       if (!target || target === p) { this.toast(p.name, "目标不在线"); return; }
       if (p.dead || target.dead) { this.toast(p.name, "目标状态无法决斗"); return; }
       if (p.duelWith || target.duelWith) { this.toast(p.name, "对方正在决斗中"); return; }
       if (inVillage(p.x, p.y) || inVillage(target.x, target.y)) { this.toast(p.name, "安全区内不能发起决斗，请到村外"); return; }
-      this.duelInvites.set(target.name, { from: p.name, at: now });
-      this.sendTo(target.name, { t: "duelInvite", from: p.name });
-      this.toast(p.name, `已向 ${target.name} 发起决斗邀请`);
+      if (practice && (inArena(p.x, p.y) || inArena(target.x, target.y))) { this.toast(p.name, "请在竞技场外进行不计分切磋"); return; }
+      const fromStream = practice ? this.practiceStream(p.name) : undefined;
+      const toStream = practice ? this.practiceStream(target.name) : undefined;
+      if (practice && (!fromStream || !toStream)) {
+        this.toast(p.name, "对方客户端暂不支持友好切磋，请对方刷新（未发起计分决斗）"); return;
+      }
+      const ref = this.seq++;
+      this.duelInvites.set(target.name, { from: p.name, at: now, practice, ref, fromStream, toStream });
+      // Different event/action names ensure that a legacy client cannot silently turn practice into a ranked fight.
+      this.sendTo(target.name, { t: practice ? "practiceInvite" : "duelInvite", from: p.name, ref });
+      this.toast(p.name, `已向 ${target.name} 发起${practice ? "友好切磋（不计分）" : "计分决斗"}邀请`);
       return;
     }
-    if (action === "accept") {
+    if (action === "accept" || action === "acceptPractice") {
       const inv = this.duelInvites.get(p.name);
-      if (!inv) { this.toast(p.name, "决斗邀请已过期"); return; }
+      if (!inv || now-inv.at > 30000) { this.duelInvites.delete(p.name); this.toast(p.name, "决斗邀请已过期"); return; }
+      if ((action === "acceptPractice") !== inv.practice || (inv.practice && msg.ref !== inv.ref) ||
+          (msg.ref !== undefined && msg.ref !== inv.ref)) { this.toast(p.name, "邀请已变化，未开始对战"); return; }
       this.duelInvites.delete(p.name);
       const from = this.players.get(inv.from);
       if (!from) { this.toast(p.name, "对方已离线"); return; }
       if (p.duelWith || from.duelWith) { this.toast(p.name, "有人正在决斗中"); return; }
       if (p.dead || from.dead || inVillage(p.x, p.y) || inVillage(from.x, from.y)) { this.toast(p.name, "现在无法开始决斗"); return; }
+      if (inv.practice && (!inv.fromStream || !inv.toStream ||
+          this.practiceStream(p.name) !== inv.toStream || this.practiceStream(from.name) !== inv.fromStream)) {
+        this.toast(p.name, "对方连接已变化，请重新发起友好切磋"); return;
+      }
+      if (inv.practice && (inArena(from.x, from.y) || inArena(p.x, p.y))) { this.toast(p.name, "请在竞技场外进行不计分切磋"); return; }
       p.duelWith = from.name; from.duelWith = p.name;
-      this.broadcastToast(`${from.name} 与 ${p.name} 开始决斗！死亡不会掉落装备。`);
+      p.practiceWith = inv.practice ? from.name : undefined; from.practiceWith = inv.practice ? p.name : undefined;
+      this.broadcastToast(`${from.name} 与 ${p.name} 开始${inv.practice ? "友好切磋（不计分）" : "计分决斗"}！死亡不会掉落装备。`);
       this.broadcast({ t: "fx", kind: "duelStart", x: p.x, y: p.y });
       return;
     }
     if (action === "decline") {
       const inv = this.duelInvites.get(p.name);
-      if (inv) {
+      if (inv && (msg.ref === undefined || msg.ref === inv.ref)) {
         this.duelInvites.delete(p.name);
         this.toast(inv.from, `${p.name} 拒绝了决斗邀请`);
       }
