@@ -169,6 +169,7 @@ button, input, select { font-family: inherit; }
 .social-cols, .trade-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 .player-list { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #33465e transparent; }
 .player-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #131c28; border: 1px solid #223245; padding: 7px 10px; border-radius: 6px; }
+.player-row.me { border-color: var(--gold); }
 .pname { color: #eef4ff; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-btns { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
 

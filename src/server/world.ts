@@ -45,6 +45,9 @@ interface PlayerData {
   bossClears: string[];
   waygates: string[];
   bounty?: BountyState;
+  arenaRating: number;
+  arenaWins: number;
+  arenaLosses: number;
 }
 
 interface P extends PlayerData {
@@ -251,6 +254,7 @@ export class World extends DurableObject {
     sql.exec(`CREATE TABLE IF NOT EXISTS players (username TEXT PRIMARY KEY, data TEXT NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS market (id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT NOT NULL, uid TEXT NOT NULL, item_id TEXT NOT NULL, price INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, inst TEXT NOT NULL DEFAULT '{}')`);
     try { sql.exec(`ALTER TABLE market ADD COLUMN inst TEXT NOT NULL DEFAULT '{}'`); } catch { /* column already exists */ }
+    sql.exec(`CREATE TABLE IF NOT EXISTS market_sales (id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT NOT NULL, buyer TEXT NOT NULL, item_id TEXT NOT NULL, price INTEGER NOT NULL, income INTEGER NOT NULL, q INTEGER NOT NULL DEFAULT 0, plus INTEGER NOT NULL DEFAULT 0, affixes TEXT NOT NULL DEFAULT '[]', at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     try {
       const rows = sql.exec(`SELECT value FROM meta WHERE key='flags'`).toArray() as any[];
@@ -322,7 +326,7 @@ export class World extends DurableObject {
     return {
       x: SPAWN_POS.x, y: SPAWN_POS.y, inventory, equipped, gold: 30, opened: [],
       checkpoint: { x: SHRINE_POS.x, y: SHRINE_POS.y }, bossKills: 0,
-      bossClears: [], waygates: ["village"],
+      bossClears: [], waygates: ["village"], arenaRating: 1000, arenaWins: 0, arenaLosses: 0,
     };
   }
 
@@ -366,7 +370,8 @@ export class World extends DurableObject {
       bossClears: p.bossClears, waygates: p.waygates,
     });
     this.sendRaw(server, this.syncPayload(p));
-    this.sendRaw(server, { t: "marketList", listings: this.marketList() });
+    this.sendRaw(server, { t: "marketList", listings: this.marketList(), sales: this.marketSales() });
+    this.sendRaw(server, { t: "arenaList", board: this.arenaLeaderboard() });
     this.sendRaw(server, this.snapshotPayload(Date.now()));
     this.broadcastOnline();
     // 只要有玩家在线，就用 alarm 驱动 20Hz 游戏循环
@@ -519,6 +524,10 @@ export class World extends DurableObject {
     if (!data.bossClears.length && data.bossKills > 0) data.bossClears.push("boss");
     data.waygates ||= ["village"];
     if (!data.waygates.length) data.waygates.push("village");
+    const rating = Number(data.arenaRating);
+    data.arenaRating = Number.isFinite(rating) ? Math.max(0, Math.floor(rating)) : 1000;
+    data.arenaWins = Math.max(0, Math.floor(Number(data.arenaWins) || 0));
+    data.arenaLosses = Math.max(0, Math.floor(Number(data.arenaLosses) || 0));
     const b = data.bounty as any;
     if (!b || typeof b.type !== "string" || !Number.isFinite(Number(b.need)) || !Number.isFinite(Number(b.gold))) {
       data.bounty = makeBounty(Number(b?.index) || 0);
@@ -550,6 +559,7 @@ export class World extends DurableObject {
           inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
           opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
           bossClears: p.bossClears, waygates: p.waygates,
+          arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
         } satisfies PlayerData),
       );
     } catch (e) {
@@ -582,6 +592,7 @@ export class World extends DurableObject {
       opened: p.opened, stats: p.stats, hp: Math.round(p.hp), mp: Math.round(p.mp),
       checkpoint: p.checkpoint, bossKills: p.bossKills, bounty: p.bounty, party: this.partyViewForPlayer(p),
       bossClears: p.bossClears, waygates: p.waygates,
+      arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
     };
   }
 
@@ -738,13 +749,16 @@ export class World extends DurableObject {
       const tr = this.trades.get(p.tradeId);
       if (tr) this.cancelTrade(tr, "有人倒下，交易取消");
     }
+    const killer = killerName ? this.players.get(killerName) : undefined;
     if (p.duelWith) {
       const other = this.players.get(p.duelWith);
       if (other) other.duelWith = null;
       p.duelWith = null;
-      this.broadcastToast(`${p.name} 倒下了！${other?.name ?? killerName ?? "对手"} 赢得决斗。`);
-    } else if (pvp && killerName) {
-      this.broadcastToast(`${killerName} 在战斗中击败了 ${p.name}。`);
+      this.broadcastToast(`${p.name} 倒下了！${killer?.name ?? other?.name ?? "对手"} 赢得决斗。`);
+      if (killer && killer !== p) this.applyArenaResult(killer, p);
+    } else if (pvp && killer) {
+      this.broadcastToast(`${killer.name} 在战斗中击败了 ${p.name}。`);
+      if (inArena(killer.x, killer.y) && inArena(p.x, p.y)) this.applyArenaResult(killer, p);
     } else {
       this.broadcastToast(`${p.name} 倒下了，正在返回存档点。`);
     }
@@ -1236,15 +1250,23 @@ export class World extends DurableObject {
       }
       this.broadcastToast(`${def.name}被击败了！${e.respawn} 秒后重生。`);
     } else if (e.elite) {
+      const partyBonus = this.partyEliteBonus(participants);
       for (const name of recipients) {
         const p = this.players.get(name);
         if (!p) continue;
-        if (e.type === "troll") this.grantEliteRewards(p);
+        let baseGold: number;
+        if (e.type === "troll") { this.grantEliteRewards(p); baseGold = 40; }
         else {
           const gold = Math.round(((e.gold[0] + e.gold[1]) / 2) * 1.8);
+          baseGold = gold;
           this.giveGold(p, gold, `击败${enemyLabel(e)} +${gold} 金币`);
           const pool = ELITE_POOLS[e.type] ?? ELITE_POOLS.archer;
           this.grantItem(p, pool[Math.floor(Math.random() * pool.length)], "elite");
+        }
+        const pct = partyBonus.get(name);
+        if (pct) {
+          const bonus = Math.max(1, Math.round(baseGold * pct));
+          this.giveGold(p, bonus, `组队精英奖励 +${bonus} 金币（+${Math.round(pct * 100)}%）`);
         }
       }
       this.broadcastToast(`${enemyLabel(e)}被击败了！`);
@@ -1260,6 +1282,22 @@ export class World extends DurableObject {
       const p = this.players.get(name);
       if (p) this.advanceBounty(p, e.type);
     }
+  }
+
+  // 组队击杀精英：队伍里每多一名在线成员，所有在线队员额外 +20% 金币（最多 +60%）
+  private partyEliteBonus(participants: Set<string>): Map<string, number> {
+    const bonus = new Map<string, number>();
+    for (const name of participants) {
+      const p = this.players.get(name);
+      if (!p?.partyId) continue;
+      const party = this.parties.get(p.partyId);
+      if (!party) continue;
+      const online = party.members.filter((m) => this.players.has(m));
+      if (online.length < 2) continue;
+      const pct = Math.min(0.6, 0.2 * (online.length - 1));
+      for (const m of online) bonus.set(m, Math.max(bonus.get(m) ?? 0, pct));
+    }
+    return bonus;
   }
 
   private advanceBounty(p: P, type: string) {
@@ -2003,7 +2041,22 @@ export class World extends DurableObject {
   }
 
   private broadcastMarket() {
-    this.broadcast({ t: "marketList", listings: this.marketList() });
+    this.broadcast({ t: "marketList", listings: this.marketList(), sales: this.marketSales() });
+  }
+
+  private marketSales() {
+    const rows = this.ctx.storage.sql.exec(
+      `SELECT id, seller, buyer, item_id, price, income, q, plus, affixes, at FROM market_sales ORDER BY id DESC LIMIT 20`,
+    ).toArray() as any[];
+    return rows.map((r) => {
+      let affixes: any[] = [];
+      try { const parsed = JSON.parse(String(r.affixes || "[]")); if (Array.isArray(parsed)) affixes = parsed; } catch { /* ignore */ }
+      return {
+        id: Number(r.id), seller: String(r.seller), buyer: String(r.buyer), itemId: String(r.item_id),
+        price: Number(r.price), income: Number(r.income), q: Number(r.q) || 0, plus: Number(r.plus) || 0,
+        affixes, at: Number(r.at),
+      };
+    });
   }
 
   private handleMarket(p: P, msg: any, now: number) {
@@ -2048,10 +2101,17 @@ export class World extends DurableObject {
       if (!r) { this.toast(p.name, "拍卖品已被买走或下架"); this.broadcastMarket(); return; }
       if (r.seller === p.name) { this.toast(p.name, "不能购买自己上架的物品"); return; }
       if (p.gold < Number(r.price)) { this.toast(p.name, "金币不足"); return; }
+      const sold = this.rowInst(r);
       sql.exec(`DELETE FROM market WHERE id=?`, id);
       p.gold = Math.floor(p.gold) - Number(r.price);
-      p.inventory.push(this.rowInst(r));
+      p.inventory.push(sold);
       const income = Math.floor(Number(r.price) * 0.95);
+      sql.exec(
+        `INSERT INTO market_sales (seller, buyer, item_id, price, income, q, plus, affixes, at) VALUES (?,?,?,?,?,?,?,?,?)`,
+        String(r.seller), p.name, String(r.item_id), Number(r.price), income, sold.q ?? 0, sold.plus ?? 0,
+        JSON.stringify(sold.affixes ?? []), now,
+      );
+      sql.exec(`DELETE FROM market_sales WHERE id <= (SELECT COALESCE(MAX(id), 0) - 200 FROM market_sales)`);
       this.savePlayer(p);
       this.withData(String(r.seller), (data) => { data.gold = Math.floor(data.gold) + income; });
       this.sendSync(p);
@@ -2065,6 +2125,49 @@ export class World extends DurableObject {
   }
 
   // ---------- duel / arena ----------
+  private arenaLeaderboard() {
+    const rows = this.ctx.storage.sql.exec(`SELECT username, data FROM players`).toArray() as any[];
+    const board: { name: string; rating: number; wins: number; losses: number }[] = [];
+    for (const r of rows) {
+      let d: any = {};
+      try { d = JSON.parse(String(r.data)); } catch { /* ignore */ }
+      const rating = Number(d.arenaRating);
+      board.push({
+        name: String(r.username),
+        rating: Number.isFinite(rating) ? Math.max(0, Math.floor(rating)) : 1000,
+        wins: Math.max(0, Math.floor(Number(d.arenaWins) || 0)),
+        losses: Math.max(0, Math.floor(Number(d.arenaLosses) || 0)),
+      });
+    }
+    board.sort((a, b) => b.rating - a.rating || b.wins - a.wins || a.name.localeCompare(b.name));
+    return board.slice(0, 20);
+  }
+
+  private broadcastArena() {
+    this.broadcast({ t: "arenaList", board: this.arenaLeaderboard() });
+  }
+
+  // 竞技场 / 决斗积分（Elo, K=32）；每次玩家对玩家击杀结算一次
+  private applyArenaResult(winner: P, loser: P) {
+    if (winner === loser || winner.dead) return;
+    const wr = winner.arenaRating, lr = loser.arenaRating;
+    const expectedW = 1 / (1 + Math.pow(10, (lr - wr) / 400));
+    const expectedL = 1 / (1 + Math.pow(10, (wr - lr) / 400));
+    const wDelta = Math.max(1, Math.round(32 * (1 - expectedW)));
+    const lDelta = Math.max(1, Math.round(32 * (1 - expectedL)));
+    winner.arenaRating = Math.max(0, wr + wDelta);
+    loser.arenaRating = Math.max(0, lr - lDelta);
+    winner.arenaWins += 1;
+    loser.arenaLosses += 1;
+    this.savePlayer(winner);
+    this.savePlayer(loser);
+    this.sendSync(winner);
+    this.sendSync(loser);
+    this.toast(winner.name, `竞技场积分 +${wDelta}（当前 ${winner.arenaRating}）`);
+    this.toast(loser.name, `竞技场积分 -${lDelta}（当前 ${loser.arenaRating}）`);
+    this.broadcastArena();
+  }
+
   private cancelDuel(p: P, reason: string) {
     const other = p.duelWith ? this.players.get(p.duelWith) : null;
     if (other) other.duelWith = null;

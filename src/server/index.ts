@@ -8,7 +8,7 @@ interface Env {
   ADMIN_TOKEN?: string;
 }
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const WORLD_ID = "world";
 const SESSION_COOKIE = "sm_session";
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;

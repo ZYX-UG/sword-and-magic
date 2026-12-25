@@ -39,6 +39,11 @@ let bounty: any = null;
 let party: any = null;
 let trade: any = null;
 let market: any[] = [];
+let marketSales: any[] = [];
+let arenaBoard: any[] = [];
+let arenaRating = 1000;
+let arenaWins = 0;
+let arenaLosses = 0;
 let online: string[] = [];
 let wasDead = false;
 let spellReadyAt = 0;
@@ -272,6 +277,7 @@ function showAuth() {
   closeModal();
   clearInvites();
   party = null; trade = null; snapshot = null; wasDead = false;
+  marketSales = []; arenaBoard = [];
   $("hud").classList.add("hidden");
   $("auth").classList.remove("hidden");
   $("chatLog").innerHTML = "";
@@ -350,7 +356,12 @@ function onMessage(msg: any) {
       break;
     case "marketList":
       market = Array.isArray(msg.listings) ? msg.listings : [];
+      marketSales = Array.isArray(msg.sales) ? msg.sales : [];
       if (currentModal === "market") renderMarket();
+      break;
+    case "arenaList":
+      arenaBoard = Array.isArray(msg.board) ? msg.board : [];
+      if (currentModal === "social") renderSocial();
       break;
     case "online":
       online = Array.isArray(msg.players) ? msg.players : [];
@@ -423,6 +434,9 @@ function applySync(msg: any) {
   if (Array.isArray(msg.bossClears)) bossClears = msg.bossClears;
   if (Array.isArray(msg.waygates)) waygates = msg.waygates;
   if (msg.flags) syncFlags(msg.flags);
+  if (typeof msg.arenaRating === "number") arenaRating = msg.arenaRating;
+  if (typeof msg.arenaWins === "number") arenaWins = msg.arenaWins;
+  if (typeof msg.arenaLosses === "number") arenaLosses = msg.arenaLosses;
   bounty = msg.bounty || null;
   if ("party" in msg) { party = msg.party || null; renderParty(); }
   bridge.opened = [...opened];
@@ -816,6 +830,18 @@ function renderSocial() {
   }
   cols.appendChild(partyCol);
   body.appendChild(cols);
+
+  body.appendChild(el("h3", "", "竞技场积分排行榜"));
+  body.appendChild(el("p", "hint", `决斗或在竞技场击败其他玩家可获得积分。我的积分：${arenaRating}（${arenaWins} 胜 / ${arenaLosses} 负）`));
+  const boardList = el("div", "player-list");
+  if (!arenaBoard.length) boardList.appendChild(el("p", "muted", "还没有积分记录。"));
+  arenaBoard.forEach((r: any, i: number) => {
+    const row = el("div", "player-row" + (r?.name === username ? " me" : ""));
+    row.appendChild(el("span", "pname", `#${i + 1} ${r?.name ?? "?"}`));
+    row.appendChild(el("span", "muted", `积分 ${Number(r?.rating) || 0} · ${Number(r?.wins) || 0} 胜 ${Number(r?.losses) || 0} 负`));
+    boardList.appendChild(row);
+  });
+  body.appendChild(boardList);
 }
 
 function renderTrade() {
@@ -996,6 +1022,33 @@ function renderMarket() {
     list.appendChild(row);
   }
   body.appendChild(list);
+
+  body.appendChild(el("h3", "", `最近成交（${marketSales.length}）`));
+  const salesList = el("div", "market-list");
+  if (!marketSales.length) salesList.appendChild(el("p", "muted", "还没有成交记录。"));
+  for (const s of marketSales) {
+    if (!s || typeof s !== "object") continue;
+    const def = ITEMS[s.itemId];
+    const row = el("div", "market-row");
+    row.appendChild(iconFor(def ? s.itemId : null, 28));
+    const info = el("div", "item-info");
+    const sn = el("div", "item-name");
+    sn.append(el("span", "", def ? `${def.name}${s.plus ? ` +${s.plus}` : ""}` : "未知道具"));
+    const sq = qualitySpan(Number(s.q) || 0);
+    if (sq) sn.appendChild(sq);
+    info.appendChild(sn);
+    info.appendChild(el("div", "item-desc", `${s.seller} → ${s.buyer}`));
+    const when = new Date(Number(s.at) || 0);
+    const stamp = `${when.getMonth() + 1}/${when.getDate()} ${String(when.getHours()).padStart(2, "0")}:${String(when.getMinutes()).padStart(2, "0")}`;
+    info.appendChild(el("div", "muted small-text", `${stamp} 成交`));
+    row.appendChild(info);
+    const rb = el("div", "market-right");
+    rb.appendChild(el("div", "price-tag", `${s.price} 金币`));
+    rb.appendChild(el("div", "muted small-text", `卖家到账 ${s.income}`));
+    row.appendChild(rb);
+    salesList.appendChild(row);
+  }
+  body.appendChild(salesList);
 }
 
 function renderBounty() {
@@ -1067,10 +1120,11 @@ function renderHelp() {
     </ul>
     <h3>社交</h3>
     <ul>
-      <li><b>组队</b>：社交面板邀请在线玩家，最多 4 人，队伍共享 Boss 奖励（在线队友）。</li>
+      <li><b>组队</b>：社交面板邀请在线玩家，最多 4 人，队伍共享 Boss 奖励（在线队友）；组队击败精英时，每多一名在线队员，所有在线队员额外获得 +20% 金币（最多 +60%）。</li>
       <li><b>交易</b>：需要靠近对方（同屏），双方放入物品与金币并各自确认后成交；修改报价会取消确认。</li>
-      <li><b>拍卖行</b>：全服寄售，48 小时有效，成交扣 5% 手续费，可随时下架收回。</li>
+      <li><b>拍卖行</b>：全服寄售，48 小时有效，成交扣 5% 手续费，可随时下架收回；面板下方可查看最近 20 条成交记录（买家、卖家、价格与卖家到账）。</li>
       <li><b>决斗</b>：村外或竞技场向玩家发起，接受后即可互相造成伤害，死亡不会掉落装备；进入安全区会中止决斗。</li>
+      <li><b>竞技场积分</b>：决斗中击败对手，或在竞技场击败其他玩家，会按 Elo 规则（初始 1000 分）结算积分并计入「社交」面板的排行榜。</li>
     </ul>
   </div>`;
 }
