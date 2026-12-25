@@ -30,7 +30,7 @@ button, input, select { font-family: inherit; }
 
 /* ---------- HUD 通用 ---------- */
 #hud { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
-#hud .btn, #hud input, #dock, #chatBox, .invite-box, #partyInvite, #tradeInvite, #duelInvite { pointer-events: auto; }
+#hud .btn, #hud input, #dock, #chatBox, #movePad, .invite-box, #partyInvite, #tradeInvite, #duelInvite { pointer-events: auto; }
 
 #vitals { position: absolute; top: 12px; left: 12px; width: 260px; }
 .bar { position: relative; height: 22px; margin-bottom: 5px; background: #0b1119; border: 1px solid #33465e; border-radius: 3px; overflow: hidden; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); }
@@ -83,7 +83,17 @@ button, input, select { font-family: inherit; }
 .action.cd { min-width: 88px; color: #93e3a9; }
 .action.cd.cooling { color: #ffb86b; }
 
-#toasts { position: absolute; right: 14px; bottom: 70px; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+#movePad { position: absolute; right: 14px; bottom: 78px; display: grid; grid-template-columns: repeat(3, 42px); grid-template-rows: repeat(2, 42px); gap: 4px; user-select: none; touch-action: none; }
+#movePad button { display: flex; align-items: center; justify-content: center; padding: 0; background: rgba(10, 15, 22, 0.86); border: 1px solid #3a4c64; border-radius: 8px; color: var(--gold); font-size: 16px; line-height: 1; cursor: pointer; touch-action: none; }
+#movePad button:hover { border-color: #56749a; }
+#movePad button.active { background: rgba(255, 209, 102, 0.28); border-color: var(--gold); }
+#movePad [data-move="up"] { grid-column: 2; grid-row: 1; }
+#movePad [data-move="left"] { grid-column: 1; grid-row: 2; }
+#movePad [data-move="down"] { grid-column: 2; grid-row: 2; }
+#movePad [data-move="right"] { grid-column: 3; grid-row: 2; }
+.move-hint { grid-column: 1; grid-row: 1; align-self: end; justify-self: center; font-size: 11px; color: #cdd9e8; text-shadow: 0 1px 2px #000; white-space: nowrap; }
+
+#toasts { position: absolute; right: 14px; bottom: 186px; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
 .toast { background: rgba(20, 28, 40, 0.95); border: 1px solid #3b516f; border-left: 3px solid var(--gold); padding: 7px 12px; border-radius: 4px; font-size: 13px; max-width: 320px; line-height: 1.45; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4); animation: toastIn 0.18s ease-out; }
 .toast.warn { border-left-color: #ff7a59; }
 @keyframes toastIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }

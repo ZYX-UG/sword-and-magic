@@ -15,6 +15,7 @@ export interface GameBridge {
   flags: { vines: boolean; boulder: boolean };
   snapshot: any | null;
   pointer: { x: number; y: number };
+  pad: { up: boolean; down: boolean; left: boolean; right: boolean };
 }
 
 export const bridge: GameBridge = {
@@ -26,6 +27,7 @@ export const bridge: GameBridge = {
   flags: { vines: false, boulder: false },
   snapshot: null,
   pointer: { x: window.innerWidth / 2, y: window.innerHeight / 2 },
+  pad: { up: false, down: false, left: false, right: false },
 };
 
 interface PlayerView {
@@ -540,9 +542,12 @@ export class GameScene extends Phaser.Scene {
 
     // 发送输入
     const k = this.keys;
+    const pad = bridge.pad;
     const keys = {
-      up: !!k.W?.isDown || !!k.UP?.isDown, down: !!k.S?.isDown || !!k.DOWN?.isDown,
-      left: !!k.A?.isDown || !!k.LEFT?.isDown, right: !!k.D?.isDown || !!k.RIGHT?.isDown,
+      up: !!k.W?.isDown || !!k.UP?.isDown || pad.up,
+      down: !!k.S?.isDown || !!k.DOWN?.isDown || pad.down,
+      left: !!k.A?.isDown || !!k.LEFT?.isDown || pad.left,
+      right: !!k.D?.isDown || !!k.RIGHT?.isDown || pad.right,
     };
     if (local) {
       if (bridge.enabled) {

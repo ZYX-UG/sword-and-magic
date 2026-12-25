@@ -162,6 +162,22 @@ function bindUI() {
     e.stopPropagation();
   });
 
+  document.querySelectorAll<HTMLElement>("#movePad [data-move]").forEach((btn) => {
+    const dir = btn.dataset.move as keyof typeof bridge.pad;
+    const set = (on: boolean) => { bridge.pad[dir] = on; btn.classList.toggle("active", on); };
+    btn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      try { btn.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      set(true);
+    });
+    for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) btn.addEventListener(ev, () => set(false));
+    btn.addEventListener("contextmenu", (e) => e.preventDefault());
+  });
+  window.addEventListener("blur", () => {
+    for (const dir of ["up", "down", "left", "right"] as const) bridge.pad[dir] = false;
+    document.querySelectorAll("#movePad [data-move]").forEach((b) => b.classList.remove("active"));
+  });
+
   window.addEventListener("keydown", (e) => {
     if ($("auth").classList.contains("hidden") === false) return;
     const active = document.activeElement as HTMLElement | null;
@@ -839,7 +855,7 @@ function renderHelp() {
   <div class="help">
     <h3>操作</h3>
     <ul>
-      <li><b>WASD</b> 移动；<b>鼠标位置</b> 决定朝向，脚下小亮点的方向就是瞄准方向。</li>
+      <li><b>WASD / 方向键</b> 移动，或按住画面右下方的方向按钮；<b>鼠标位置</b> 决定朝向，脚下小亮点的方向就是瞄准方向。</li>
       <li><b>鼠标左键 / J</b> 普通攻击（消耗武器攻击间隔，可暴击）。</li>
       <li><b>Q / 鼠标右键</b> 施放已装备的法术（消耗法力，有冷却）。</li>
       <li><b>空格</b> 翻滚冲刺，短暂无敌，冷却 1 秒。</li>
