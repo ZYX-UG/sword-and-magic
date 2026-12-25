@@ -213,3 +213,87 @@ button, input, select { font-family: inherit; }
   #actionBar { display: none; }
   #chatBox { width: 58vw; }
 }
+
+/* The wrapper is layout-neutral on desktop; the original keyboard HUD stays intact. */
+#fieldSheet { display: contents; }
+.touch-only { display: none; }
+
+@media (pointer: coarse) {
+  #app {
+    --left: max(12px, env(safe-area-inset-left));
+    --right: max(12px, env(safe-area-inset-right));
+    --top: max(10px, env(safe-area-inset-top));
+    --bottom: max(16px, env(safe-area-inset-bottom));
+  }
+  #auth { overflow: auto; padding: var(--top) var(--right) var(--bottom) var(--left); }
+  .auth-card { margin: auto; flex: none; max-width: 100%; }
+  #authForm input, #chatInput, .input { font-size: 16px; }
+  #movePad, #actionBar, #gearMini { display: none; }
+
+  #vitals { top: var(--top); left: var(--left); width: clamp(104px, 37vw, 200px); }
+  #vitals .bar { height: 17px; margin-bottom: 3px; background: #131e29df; }
+  #vitals .bar span { font-weight: 600; font-size: 11px; line-height: 15px; }
+  #fieldTools { display: flex; position: absolute; right: var(--right); top: var(--top); gap: 6px; }
+  #fieldTools .btn, .sheet-head .btn, #chatSend { min-width: 46px; min-height: 44px; }
+  #fieldTools .btn { background: #111e2ef2; border-color: #718196; padding: 6px 9px; }
+  #bossBar { top: calc(var(--top) + 48px); width: min(70vw, 340px); }
+  #bossBar .boss-name { font-size: 12px; margin-bottom: 2px; }
+
+  #combatTouch { display: block; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+  #thumbStick, #thumbActions button { border-radius: 50%; touch-action: none; pointer-events: auto; }
+  #thumbStick {
+    width: clamp(96px, 28vmin, 122px); aspect-ratio: 1; position: absolute;
+    left: var(--left); bottom: var(--bottom); display: grid; place-items: center;
+    background: radial-gradient(circle, #2439518f 40%, #142235ae 41%, #21344794 67%, #91a7bb94 69%, #24384ba6 70%);
+    border: 1px solid #a4b9c9b0; box-shadow: 0 2px 8px #0006;
+  }
+  #thumbCap { width: 45%; aspect-ratio: 1; border-radius: 50%; border: 1px solid #b9cbdcbd;
+    background: #243649df; color: #e7efff; display: grid; place-items: center; font-size: 13px; }
+  #thumbStick.held #thumbCap { border-color: var(--gold); color: var(--gold); }
+  #thumbActions { position: absolute; right: var(--right); bottom: var(--bottom); display: grid;
+    grid-template-columns: 48px 60px; grid-template-rows: 48px 60px; align-items: center; justify-items: center; gap: 5px; }
+  #thumbActions button { position: relative; width: 48px; height: 48px; padding: 0;
+    line-height: 1.1; font-family: inherit; font-size: 13px; font-weight: 600;
+    color: #e0edfa; background: #17293be8; border: 1px solid #8098b1; box-shadow: 0 2px 8px #0006; }
+  #thumbActions [data-action="attack"] { width: 60px; height: 60px; font-size: 16px; color: #ffe3a8; border: 2px solid #deba70; background: #3b3022ec; }
+  #thumbActions [data-action="cast"] { color: #e7d9ff; border-color: #b49ace; }
+  #thumbActions button:active { background: #635433; border-color: var(--gold); }
+  #thumbActions small:not(:empty) { display: block; font-size: 10px; color: var(--gold); }
+  #toasts { right: var(--right); bottom: calc(var(--bottom) + 120px); max-width: min(70vw, 320px); }
+  #toasts .toast { font-size: 12px; padding: 5px 8px; }
+  #toasts .toast:nth-last-child(n+3) { display: none; }
+  #partyInvite, #tradeInvite, #duelInvite { z-index: 1; width: max-content; max-width: calc(100% - 24px); white-space: normal; gap: 5px; padding: 4px 7px; }
+  #hud .invite-text { min-width: 0; overflow-wrap: anywhere; }
+  #partyInvite .btn, #tradeInvite .btn, #duelInvite .btn { min-height: 44px; flex-shrink: 0; }
+  #partyInvite { top: calc(var(--top) + 92px); }
+  #tradeInvite { top: calc(var(--top) + 148px); }
+  #duelInvite { top: calc(var(--top) + 204px); }
+
+  #fieldSheet, #chatBox { display: none; position: absolute; inset: var(--top) var(--right) auto var(--left);
+    z-index: 3; max-width: 500px; margin: 0 0 0 auto; max-height: calc(100% - var(--top) - var(--bottom));
+    padding: 12px; overflow-y: auto; overscroll-behavior: contain; pointer-events: auto;
+    background: #101b28fa; border: 1px solid #5c718c; border-radius: 10px; box-shadow: 0 8px 32px #0009; }
+  #hud[data-panel="menu"] #fieldSheet { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 10px; }
+  #hud[data-panel="chat"] #chatBox { display: grid; width: auto; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  #hud:is([data-panel="menu"], [data-panel="chat"]) :is(#fieldTools, #combatTouch) { display: none; }
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; grid-column: 1/-1;
+    color: #ffe2a0; padding-bottom: 6px; border-bottom: 1px solid #35465b; }
+  #fieldSheet :is(#topRight, #minimap, #partyHud, #dock, #questHint) { position: static; width: auto; max-width: none; transform: none; }
+  #dock { grid-row: 2; grid-column: 1/-1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  #dock .btn, #topRight .btn { min-height: 44px; }
+  #topRight { grid-column: 1/-1; order: 4; flex-wrap: wrap; }
+  #topRight [data-open="help"] { margin-left: auto; }
+  #minimap { grid-column: 1; grid-row: 3 / span 2; align-self: start; }
+  #minimap canvas { width: 72px; height: 84px; }
+  #questHint, #partyHud { grid-column: 2; text-align: left; align-self: start; }
+  #questHint { grid-row: 3; padding: 7px 8px; }
+  #partyHud { grid-row: 4; }
+  #partyHud:empty { display: none; }
+  #chatLog { height: min(25dvh, 200px); grid-column: 1/-1; margin: 0; }
+  #chatInput { min-width: 0; }
+  #chatSend { display: block; }
+  #modal { padding: var(--top) var(--right) var(--bottom) var(--left); }
+  .modal-card { width: min(100%, 840px); max-height: 100%; padding: 0 10px 12px; }
+  .modal-head { position: sticky; top: 0; z-index: 1; padding: 6px 0; background: #0e151f; }
+  #modal .btn { min-height: 44px; }
+}

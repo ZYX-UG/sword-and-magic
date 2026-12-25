@@ -9,6 +9,7 @@ import type { WorldFlags } from "../shared/map";
 import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./textures";
 import { sfx } from "./audio";
+import { bindThumbs, touchLayout } from "./touch";
 
 const $ = (id: string) => document.getElementById(id) as HTMLElement;
 
@@ -111,9 +112,27 @@ function appendChat(m: any) {
   box.scrollTop = box.scrollHeight;
 }
 
+type FieldPanel = "menu" | "chat" | null;
+let fieldPanel: FieldPanel = null;
+let resetThumbs = () => {};
+function setFieldPanel(panel: FieldPanel) {
+  fieldPanel = touchLayout.matches ? panel : null;
+  $("hud").dataset.panel = fieldPanel || "";
+  $("menuToggle").setAttribute("aria-expanded", String(fieldPanel === "menu"));
+  $("chatToggle").setAttribute("aria-expanded", String(fieldPanel === "chat"));
+  if (fieldPanel !== "chat" && document.activeElement === $("chatInput")) $("chatInput").blur();
+  refreshEnabled();
+}
+function focusChat() {
+  if (touchLayout.matches) setFieldPanel("chat");
+  $("chatInput").focus();
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
 function refreshEnabled() {
   const typing = document.activeElement === $("chatInput");
-  bridge.enabled = !!username && connected && !isDead() && !currentModal && !typing;
+  const enabled = !!username && connected && !isDead() && !currentModal && !typing && !fieldPanel;
+  if (bridge.enabled && !enabled) resetThumbs();
+  bridge.enabled = enabled;
 }
 
 function send(msg: any) {
@@ -133,7 +152,13 @@ function syncFlags(f: any) {
 // ---------- boot ----------
 function boot() {
   bridge.send = (msg: any) => { send(msg); };
-  window.addEventListener("pointermove", (e) => { bridge.pointer.x = e.clientX; bridge.pointer.y = e.clientY; }, { passive: true });
+  const mouseAim = (e: PointerEvent) => {
+    if (e.pointerType === "touch" && touchLayout.matches) return;
+    bridge.pointer.x = e.clientX; bridge.pointer.y = e.clientY;
+    bridge.scene?.useMouseAim();
+  };
+  window.addEventListener("pointermove", mouseAim, { passive: true });
+  window.addEventListener("pointerdown", mouseAim, { passive: true });
   window.addEventListener("pointerdown", () => sfx.unlock(), { once: true });
   window.addEventListener("keydown", () => sfx.unlock(), { once: true });
 
@@ -182,19 +207,31 @@ function bindUI() {
   });
 
   const chatInput = $("chatInput") as HTMLInputElement;
+  resetThumbs = bindThumbs({
+    enabled: () => bridge.enabled,
+    move: (x, y, angle) => bridge.scene?.moveThumb(x, y, angle),
+    stop: () => bridge.scene?.stopThumb(),
+    action: kind => bridge.scene?.queueThumbAction(kind),
+  });
+  $("menuToggle").onclick = () => setFieldPanel(fieldPanel === "menu" ? null : "menu");
+  $("chatToggle").onclick = focusChat;
+  $("menuClose").onclick = $("chatClose").onclick = () => setFieldPanel(null);
+  touchLayout.addEventListener("change", () => setFieldPanel(null));
+  const submitChat = () => {
+    const text = chatInput.value.trim();
+    if (text) send({ t: "chat", text });
+    chatInput.value = "";
+    chatInput.blur();
+    setFieldPanel(null);
+  };
+  $("chatSend").onclick = submitChat;
   chatInput.addEventListener("focus", refreshEnabled);
   chatInput.addEventListener("blur", refreshEnabled);
   chatInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      const text = chatInput.value.trim();
-      if (text) send({ t: "chat", text });
-      chatInput.value = "";
-      chatInput.blur();
-    } else if (e.key === "Escape") {
-      chatInput.blur();
-    }
     e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") { e.preventDefault(); submitChat(); }
+    else if (e.key === "Escape") { chatInput.blur(); setFieldPanel(null); }
   });
 
   document.querySelectorAll<HTMLElement>("#movePad [data-move]").forEach((btn) => {
@@ -220,11 +257,12 @@ function bindUI() {
     if (e.key === "Escape") {
       if (typing) { active!.blur(); return; }
       if (currentModal) { closeModal(); e.preventDefault(); }
+      else if (fieldPanel) { setFieldPanel(null); e.preventDefault(); }
       return;
     }
     if (e.key === "Enter" && !typing && !currentModal && !isDead()) {
       e.preventDefault();
-      chatInput.focus();
+      focusChat();
     }
   });
 }
@@ -273,6 +311,7 @@ async function logout() {
 
 function showAuth() {
   username = null;
+  setFieldPanel(null);
   connected = false;
   closeModal();
   clearInvites();
@@ -503,6 +542,7 @@ function updateHud() {
   else if (!(flags.seal1 && flags.seal2 && flags.seal3)) hint = "目标：从古树秘境东侧进入龙眠洞窟，按 E 点亮三座符文石柱。";
   else if (!bossClears.includes("caveboss")) hint = "目标：穿过符文门，在龙眠洞窟深处击败“地脉守卫·泰坦”。";
   else hint = "主线完成！可挑战竞技场、拍卖行，或刷装备尝试不同构筑。";
+  if (touchLayout.matches) hint = hint.replace("按 E", "点「交互」").replace("（Q / 右键）", "（点「施法」）");
   if ($("questHint").textContent !== hint) $("questHint").textContent = hint;
   drawMinimap();
 }
@@ -576,6 +616,13 @@ function updateCooldowns() {
   const now = Date.now();
   const d = Math.max(0, dashReadyAt - now);
   const s = Math.max(0, spellReadyAt - now);
+  if (touchLayout.matches) {
+    const mark = (id: string, ms: number) => {
+      const label = ms > 0 ? (ms / 1000).toFixed(1) + "s" : "";
+      if ($(id).textContent !== label) $(id).textContent = label;
+    };
+    mark("touchDash", d); mark("touchSpell", s);
+  }
   $("dashCd").textContent = d > 0 ? `翻滚 ${(d / 1000).toFixed(1)}s` : "翻滚就绪";
   $("spellCd").textContent = s > 0 ? `法术 ${(s / 1000).toFixed(1)}s` : "法术就绪";
   $("dashCd").classList.toggle("cooling", d > 0);
@@ -632,6 +679,7 @@ function clearInvites() {
 function openModal(kind: string) {
   if (kind === "trade" && isDead()) return;
   currentModal = kind;
+  if (fieldPanel) setFieldPanel(null);
   const modal = $("modal");
   modal.classList.remove("hidden");
   const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明" };
@@ -803,7 +851,7 @@ function renderSocial() {
     });
     mk("交易", () => send({ t: "trade", action: "request", target: name }));
     mk("决斗", () => send({ t: "duel", action: "request", target: name }));
-    mk("私聊", () => { closeModal(); const input = $("chatInput") as HTMLInputElement; input.value = `/w ${name} `; input.focus(); });
+    mk("私聊", () => { closeModal(); const input = $("chatInput") as HTMLInputElement; input.value = `/w ${name} `; focusChat(); });
     row.appendChild(btns);
     list.appendChild(row);
   }
@@ -1086,6 +1134,7 @@ function renderHelp() {
   body.innerHTML = `
   <div class="help">
     <h3>操作</h3>
+    <p class="hint">触屏：左手拖动摇杆移动并转向，右手点攻击、施法、翻滚或交互；也可轻点场地单独瞄准。菜单内可查看地图、目标并进入各功能。</p>
     <ul>
       <li><b>WASD / 方向键</b> 移动，或按住画面右下方的方向按钮；<b>鼠标位置</b> 决定朝向，脚下小亮点的方向就是瞄准方向。</li>
       <li><b>鼠标左键 / J</b> 普通攻击（消耗武器攻击间隔，可暴击）。</li>
