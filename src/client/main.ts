@@ -144,7 +144,9 @@ function focusChat() {
 }
 function refreshEnabled() {
   const typing = document.activeElement === $("chatInput");
-  const enabled = !!username && connected && !joining && !isDead() && !currentModal && !typing && !fieldPanel;
+  // Local-first controls remain live while the socket reconnects. send()
+  // already drops packets when closed, and prediction reconciles on welcome.
+  const enabled = !!username && !joining && !isDead() && !currentModal && !typing && !fieldPanel;
   if (bridge.enabled && !enabled) resetThumbs();
   bridge.enabled = enabled;
 }
@@ -737,7 +739,7 @@ function renderGearMini() {
 
 function updateCooldowns() {
   const now = Date.now();
-  const live = bridge.combatTiming ? bridge.scene?.remainingCooldowns() : undefined;
+  const live = bridge.scene?.remainingCooldowns();
   const d = live ? live.dash : Math.max(0, dashReadyAt - now);
   const s = live ? live.spell : Math.max(0, spellReadyAt - now);
   if (touchLayout.matches) {

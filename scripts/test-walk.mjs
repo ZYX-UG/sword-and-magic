@@ -1,48 +1,60 @@
 // Node 24+: node scripts/test-walk.mjs
+// Local-first walking: immediate held-input motion, no acknowledgment budget,
+// smooth correction to authority, and wall collision. No network.
 import assert from "node:assert/strict";
 import { canStand, defaultFlags } from "../src/shared/map.ts";
 import { WalkPreview } from "../src/client/walk-preview.ts";
-const free = () => true, ms = 1000/60, speed = 150;
-const w = new WalkPreview(), p = {x: 0, y: 0};
-const step = (n, dx, dy, stand=free, tx=0, ty=0) =>
-  w.step(p, tx, ty, dx, dy, speed, ms/1000, n*ms, stand);
-w.snapshot(0);
-assert(step(1,1,0) && p.x > 1);                     // no round-trip
-for(let n=2;n<=34;n++) step(n,1,0);
-assert(Math.abs(p.x-82.5)<1e-6);                     // silent server: 550ms lead bound
-const before=p.x;
-assert(step(35,-1,0) && p.x<before);                   // immediate reversal
-const stopped=p.x;
-step(36,0,0); step(40,0,0);
-assert.equal(p.x,stopped);                             // no stale snap on lift
-w.snapshot(45*ms); step(47,0,0);
-assert(p.x<stopped);                                   // server wins after grace
-w.suspend(50*ms,200); assert(!step(51,1,0));          // dash/respawn lockout
-const diag = new WalkPreview(), pos = {x:0,y:0};
-for(let i=0;i<12;i++) {
-  diag.snapshot(i*ms);
-  diag.step(pos,pos.x,pos.y,1,1,speed,ms/1000,i*ms,(x,y)=>x<5&&y<80);
-  assert(pos.x<5 && pos.y<80);
-}
-assert(pos.y>18);                                     // slide along a wall
-assert(!diag.step(pos,pos.x,pos.y,1,1,speed,ms/1000,1200,free)); // stale
-assert(!diag.step(pos,600,400,1,0,speed,ms/1000,1201,free));    // no teleport guess
-console.log("PASS walk preview: start, cap, reversal, stop, correction, locks, walls, stale state");
 
-// A wall can reject just one axis of a legal projected endpoint. The other
-// axis must not take the sprite outside its lead circle (QA corner repro).
-const corner = new WalkPreview(), foot = {x:20,y:460}, flags = defaultFlags();
-const field = (x,y) => canStand(x,y,9,flags);
-corner.snapshot(0);
-for (let i=0;i<22;i++) {
-  corner.step(foot,20,460,i<12?0:1,i<12?-1:0,150,1/60,(i+1)*ms,field);
-  assert(field(foot.x,foot.y));
-  assert(Math.hypot(foot.x-20,foot.y-460)<=150*0.55+1e-6, "axis-separated wall slide exceeded the lead cap");
+const free = () => true, ms = 1000 / 60, speed = 150;
+const w = new WalkPreview(), p = { x: 0, y: 0 };
+const step = (n, dx, dy, stand = free, tx = 0, ty = 0) =>
+  w.step(p, tx, ty, dx, dy, speed, ms / 1000, n * ms, stand);
+
+assert(step(1, 1, 0) && p.x > 2); // first frame moves without an ack
+for (let n = 2; n <= 121; n++) step(n, 1, 0);
+assert(Math.abs(p.x - speed * 121 * ms / 1000) < 0.05, "2s of local walking is not capped");
+assert(p.x > 290, `old lead limits must be gone: ${p.x}`);
+
+const before = p.x;
+assert(step(122, -1, 0) && p.x < before); // immediate reversal
+const stopped = p.x;
+assert(step(123, 0, 0)); // lift: start easing to authority, no snap
+assert(p.x < stopped, "smooth correction should begin after release");
+assert(p.x > stopped - 5, "correction must not teleport");
+const firstDrop = stopped - p.x;
+assert(firstDrop <= Math.max(160, speed * 1.6) * (ms / 1000) + 1e-6);
+for (let n = 0; n < 120; n++) step(124 + n, 0, 0); // authority stays at 0
+assert(Math.abs(p.x) < 0.02, `should settle at authority: ${p.x}`);
+assert(!step(300, 0, 0), "settled idle releases control to generic interpolation");
+
+w.suspend(400 * ms, 200);
+assert(!step(401, 1, 0)); // dash/respawn/transition lockout
+
+// Held input continues moving even where old 550ms/650ms windows froze it.
+const silent = new WalkPreview(), sp = { x: 0, y: 0 };
+for (let n = 0; n < 180; n++) silent.step(sp, 0, 0, 1, 0, speed, 1 / 60, n * ms, free);
+assert(Math.abs(sp.x - speed * 180 * ms / 1000) < 0.05);
+assert(sp.x > 420, "silent server keeps local control");
+
+// Collision: axis-separated slide along walls stays legal at every step.
+const diag = new WalkPreview(), pos = { x: 0, y: 0 };
+for (let i = 0; i < 120; i++) {
+  diag.step(pos, 0, 0, 1, 1, speed, ms / 1000, i * ms, (x, y) => x < 5 && y < 80);
+  assert(pos.x < 5 && pos.y < 80);
 }
-// An updated server anchor can itself move the circle under a previously
-// legal foot, including on the first stopped frame.
-const rec = new WalkPreview(), rp = {x:21,y:0};
-rec.snapshot(0); rec.step(rp,0,0,1,0,150,1/60,1,free);
-rec.snapshot(20); rec.step(rp,-5,0,0,0,150,1/60,20,free);
-assert(Math.hypot(rp.x+5,rp.y)<=150*0.55+1e-6);
-console.log("PASS wall-slide and moved-anchor radius invariants");
+assert(pos.x < 5 && pos.y > 79, `wall slide wrong: ${pos.x},${pos.y}`);
+
+// Real map collision footprint and a large authority correction remain smooth.
+const corner = new WalkPreview(), foot = { x: 20, y: 460 }, flags = defaultFlags();
+const field = (x, y) => canStand(x, y, 9, flags);
+for (let i = 0; i < 60; i++) {
+  corner.step(foot, 20, 460, i < 30 ? 0 : 1, i < 30 ? -1 : 0, 150, 1 / 60, i * ms, field);
+  assert(field(foot.x, foot.y), "collision violation");
+}
+const rec = new WalkPreview(), rp = { x: 200, y: 0 };
+rec.step(rp, 0, 0, 0, 0, 150, 1 / 60, 16, free);
+assert(rp.x > 190 && rp.x < 200, `large correction jumped: ${rp.x}`);
+for (let i = 2; i < 200; i++) rec.step(rp, 0, 0, 0, 0, 150, 1 / 60, i * ms, free);
+assert(Math.abs(rp.x) < 0.02, `large correction did not finish: ${rp.x}`);
+
+console.log("PASS local-first walk: immediate move, no caps, reversal, smooth correction, offline, walls");

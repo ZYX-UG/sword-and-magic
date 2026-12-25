@@ -1,6 +1,7 @@
 import { sequenced, type EconomyOp } from "../shared/economy-command";
 import { lane, MessageBudget } from "./socket-policy";
 import { SnapshotStream } from "./snapshot-stream";
+import { PositionHistory, clampLag } from "../shared/lag-comp";
 import { DurableObject } from "cloudflare:workers";
 import { neutral, mask, TICK_MS, MOVE_LEASE_MS, STILL_MS, SAVE_MS, WATCHDOG_MS } from "../shared/cadence";
 import {
@@ -282,6 +283,7 @@ export class World extends DurableObject {
   private timer: ReturnType<typeof setInterval> | null = null;
   private quietSince = 0;
   private lastStep = 0;
+  private history = new PositionHistory();
   private lastSnapshot = "";
   private snapshots = new SnapshotStream();
   private sockets = new WeakMap<WebSocket, SocketInfo>();
@@ -1086,6 +1088,7 @@ export class World extends DurableObject {
     this.updateTelegraphs(now);
     this.updateProjectiles(now, dt);
     this.updateTrades(now);
+    this.recordHistory(now);
     // 邀请过期
     for (const [target, inv] of [...this.partyInvites]) if (now - inv.at > 30000) this.partyInvites.delete(target);
     for (const [target, inv] of [...this.tradeReqs]) if (now - inv.at > 30000) this.tradeReqs.delete(target);
@@ -1095,6 +1098,13 @@ export class World extends DurableObject {
     }
     this.maintenance(now);
     this.broadcastSnapshot(now);
+  }
+
+  // Sampled at the authoritative tick rate; read only by instant-hit checks.
+  private recordHistory(now: number) {
+    for (const p of this.players.values()) if (!p.dead) this.history.record(`p:${p.name}`, now, p.x, p.y);
+    for (const e of this.enemies) if (!e.dead) this.history.record(`e:${e.id}`, now, e.x, e.y);
+    this.history.prune(now);
   }
 
   private maintenance(now: number, alarmDue = false) {
@@ -2057,10 +2067,10 @@ export class World extends DurableObject {
       }
       case "attack":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
-        this.tryAttack(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined); break;
+        this.tryAttack(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag); break;
       case "cast":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
-        this.tryCast(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined); break;
+        this.tryCast(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag); break;
       case "dash":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
         this.tryDash(p, now); break;
@@ -2079,8 +2089,10 @@ export class World extends DurableObject {
     }
   }
 
-  private tryAttack(p: P, now: number, aid?: number) {
+  private tryAttack(p: P, now: number, aid?: number, lagRaw?: unknown) {
     if (p.dead || now < p.nextAttack) return;
+    const lag = clampLag(lagRaw), when = now - lag;
+    const view = (id: string, x: number, y: number) => lag > 0 ? this.history.at(id, when) ?? { x, y } : { x, y };
     const w = this.equippedDef(p, "weapon");
     const st = p.stats;
     const range = st.range, arc = st.arc, dmg = st.dmg;
@@ -2101,7 +2113,8 @@ export class World extends DurableObject {
     // 近战敌人
     for (const e of this.enemies) {
       if (e.dead) continue;
-      const dx = e.x - p.x, dy = e.y - p.y;
+      const ep = view(`e:${e.id}`, e.x, e.y);
+      const dx = ep.x - p.x, dy = ep.y - p.y;
       const d = Math.hypot(dx, dy);
       if (d > range + e.radius) continue;
       if (d > 20 && Math.abs(this.normAngle(Math.atan2(dy, dx) - p.aim)) > arc / 2) continue;
@@ -2115,7 +2128,8 @@ export class World extends DurableObject {
     // 近战 PvP
     for (const other of this.players.values()) {
       if (other === p || !this.canPvp(p, other)) continue;
-      const dx = other.x - p.x, dy = other.y - p.y;
+      const op = view(`p:${other.name}`, other.x, other.y);
+      const dx = op.x - p.x, dy = op.y - p.y;
       const d = Math.hypot(dx, dy);
       if (d > range + 10) continue;
       if (d > 20 && Math.abs(this.normAngle(Math.atan2(dy, dx) - p.aim)) > arc / 2) continue;
@@ -2124,8 +2138,10 @@ export class World extends DurableObject {
     }
   }
 
-  private tryCast(p: P, now: number, aid?: number) {
+  private tryCast(p: P, now: number, aid?: number, lagRaw?: unknown) {
     if (p.dead) return;
+    const lag = clampLag(lagRaw), when = now - lag;
+    const view = (e: Enemy) => lag > 0 ? this.history.at(`e:${e.id}`, when) ?? e : e;
     const def = this.equippedDef(p, "spell");
     if (!def?.spell) { this.toast(p.name, "尚未装备法术。打开背包装备一个法术。"); return; }
     const sp = def.spell;
@@ -2173,12 +2189,14 @@ export class World extends DurableObject {
         let bestD = b === 0 ? sp.range ?? 300 : 180;
         for (const e of this.enemies) {
           if (e.dead || hit.has(e)) continue;
-          const d = Math.hypot(e.x - cx, e.y - cy);
+          const ep = view(e);
+          const d = Math.hypot(ep.x - cx, ep.y - cy);
           if (d <= bestD + e.radius * 0.5) { bestD = d; bestE = e; }
         }
         if (!bestE) break;
         hit.add(bestE);
-        points.push({ x: bestE.x, y: bestE.y });
+        const bp = view(bestE);
+        points.push({ x: bp.x, y: bp.y });
         const crit = Math.random() < p.stats.crit;
         this.hurtEnemy(bestE, hitDmg * (crit ? 1.75 : 1), p, crit, "enemy");
         cx = bestE.x; cy = bestE.y; hitDmg *= 0.75;
@@ -2193,7 +2211,8 @@ export class World extends DurableObject {
       const radius = sp.radius ?? 130;
       for (const e of [...this.enemies]) {
         if (e.dead) continue;
-        if (Math.hypot(e.x - p.x, e.y - p.y) > radius + e.radius * 0.5) continue;
+        const ep = view(e);
+        if (Math.hypot(ep.x - p.x, ep.y - p.y) > radius + e.radius * 0.5) continue;
         const crit = Math.random() < p.stats.crit;
         this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy");
         if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);
@@ -2205,7 +2224,8 @@ export class World extends DurableObject {
       const radius = sp.radius ?? 110;
       for (const e of [...this.enemies]) {
         if (e.dead) continue;
-        if (Math.hypot(e.x - tx, e.y - ty) > radius + e.radius * 0.5) continue;
+        const ep = view(e);
+        if (Math.hypot(ep.x - tx, ep.y - ty) > radius + e.radius * 0.5) continue;
         const crit = Math.random() < p.stats.crit;
         this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy");
         if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);

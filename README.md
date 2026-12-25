@@ -1,6 +1,6 @@
 # 剑与魔法：晨风传说
 
-同屏实时动作像素 RPG。探索晨风村、迷雾森林、远古遗迹、腐沼湿地、龙眠洞窟，以及 v0.7 新增的终章区域「星陨天宫」；开宝箱、刷词条装备、强化、做悬赏、打精英和多阶段首领。v0.7 起采用 NinjaAdventure 开源像素角色/首领美术与全新深靛青金 UI，通关天宫后获得称号「星陨守望者」与通关纪念。内置账号存档、神龛传送、组队、交易、带成交记录的拍卖行，以及带 Elo 积分排行榜的竞技场。
+同屏实时动作像素 RPG。探索晨风村、迷雾森林、远古遗迹、腐沼湿地、龙眠洞窟，以及 v0.7 新增的终章区域「星陨天宫」；开宝箱、刷词条装备、强化、做悬赏、打精英和多阶段首领。v0.7 起采用 NinjaAdventure 开源像素角色/首领美术与全新深靛青金 UI，通关天宫后获得称号「星陨守望者」与通关纪念。v0.8.0 改为本地优先操作与有上限服务端延迟补偿：自己的走位、翻滚、挥砍与施法起手不再被网络确认卡住，命中判定回看 300ms 内的权威位置，奖励与伤害结算仍由服务器决定。内置账号存档、神龛传送、组队、交易、带成交记录的拍卖行，以及带 Elo 积分排行榜的竞技场。
 
 技术栈：Phaser 3 + Vite + TypeScript（前端），Cloudflare Workers + Static Assets + 单个 Durable Object（SQLite 存储，实时 WebSocket），零外部数据库/Redis。
 
@@ -42,7 +42,7 @@ npm run test:smoke         # 联机冒烟测试（默认测 http://127.0.0.1:878
 npm run test:world         # 独立的本地五人、休眠/重连/存档恢复回归
 ```
 
-运行 `node scripts/test-walk.mjs && node scripts/test-stride.mjs && node scripts/test-dash.mjs`（Node 24+）可验证行走/翻滚本地预测的有界性、转向、松手、碰撞、断包回退与特殊动作锁。
+运行 `node scripts/test-walk.mjs && node scripts/test-stride.mjs && node scripts/test-dash.mjs && node scripts/test-lag-comp.mjs && node scripts/test-lag-world.mjs`（Node 24+）可验证本地优先行走/翻滚（无 hard cap、平滑纠偏、碰撞与动作锁）、服务端 300ms 回溯历史边界，以及双人真实 WebSocket 的延迟补偿命中。详见[本地优先与延迟补偿](docs/local-first.md)。
 
 可选触屏验收（仅本地）：安装 Python Playwright 和 Chromium，启动本地服后运行 `python3 scripts/test-touch.py`。
 横竖屏实测、双指输入和截图写入 `.tmp/touch/`；可用 `CHROMIUM` 指定浏览器、`GAME_URL` 指定回环端口。
@@ -52,6 +52,8 @@ npm run test:world         # 独立的本地五人、休眠/重连/存档恢复�
 弱网入口验收见[登录页加载与复现](docs/login-entry.md)：先用原账号登录，再下载游戏。加载失败可重试，不需要重新注册。
 
 ## 版本记录
+
+**v0.8.0 本地优先 · 延迟补偿**：移除行走的 550/1400ms、420px 与静默停走上限，键盘/方向键/触屏摇杆按住即按墙钟行走，松手后只做平滑纠偏；翻滚去掉 900/2600ms 等确认超时，确认快照未到也能继续本地走，有快照但缺确认时 1500ms 宽限平滑交接；普攻/施法起手与冷却 HUD 不再依赖 `combatTiming` 协商。服务端新增每 tick 的 500ms 位置历史，对近战（怪物与 PvP）以及连锁闪电、霜爆新星、陨星术的命中判定按客户端上报的 `lag` 回溯最多 300ms；伤害、击退、掉落、资源与存档仍走权威结算。新增 `test-lag-comp.mjs`、`test-lag-world.mjs` 并重写行走/翻滚/重放测试。详见[设计与边界](docs/local-first.md)。
 
 **v0.7.0 星陨天宫 · 全面换新**：新增终章区域星陨天宫（星桥、观星台、三枚星盘机关、核心结界、星陨守望·阿斯特拉多阶段首领与陨星术落点预警/爆发）；角色与伙伴采用 NinjaAdventure（CC0）开源像素素材，首领/怪物/地块调色板与道具图标在项目内重新绘制统一风格，全站 UI 改用深靛青玉与鎏金主题，并包含登录页、HUD、背包、移动端触控的完整新样式。详见[星陨天宫与换新说明](docs/star-palace.md)。
 

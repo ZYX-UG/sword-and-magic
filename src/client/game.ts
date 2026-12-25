@@ -11,7 +11,7 @@ import { InputCadence, mask, neutral, type MoveKeys } from "../shared/cadence";
 import { sfx } from "./audio";
 import { touchLayout } from "./touch";
 import { WalkPreview } from "./walk-preview";
-import { WalkReplay, MAX_SPAN_MS } from "./walk-replay";
+import { WalkReplay } from "./walk-replay";
 import { DashPreview, DASH_COOLDOWN_MS, DASH_MS } from "./dash-preview";
 import { combatClock, RemoteTrack, ActionLedger, type ActionKind } from "./combat-timeline";
 import { shakeFactor } from "./comfort";
@@ -172,7 +172,6 @@ export class GameScene extends Phaser.Scene {
   private dash = new DashPreview();
   private nextDashAt = 0;
   private nextGhostAt = 0;
-  private lastLocalServerTime = 0;
   private actions = new ActionLedger();
   private suspendWalk(now: number, ms = 0) {
     this.walkPreview.suspend(now, ms);
@@ -240,7 +239,7 @@ export class GameScene extends Phaser.Scene {
     const sp = bridge.spellId ? ITEMS[bridge.spellId]?.spell : undefined;
     const legal = v && !v.data.dead && (kind === "attack" || sp && v.data.mp >= sp.cost &&
       !(sp.type === "heal" && v.data.hp >= v.data.maxHp - 0.5));
-    const aid = bridge.combatTiming && legal ?
+    const aid = legal ?
       this.actions.begin(kind, performance.now(), 1000 * (kind === "attack" ? bridge.weaponCd : sp!.cd)) : undefined;
     if (aid && v) {
       v.actionUntil = this.time.now + (kind === "attack" ? 170 : 220);
@@ -249,13 +248,13 @@ export class GameScene extends Phaser.Scene {
         this.swingFx(v.sprite.x, v.sprite.y, aim, v.data.w ?? "fist", def?.range ?? 40);
       } else this.castFx(v.sprite.x, v.sprite.y, aim);
     }
-    bridge.send({ t: kind, aim, ...(aid ? { aid } : {}) });
+    bridge.send({ t: kind, aim, lag: combatClock.rewindMs(), ...(aid ? { aid } : {}) });
   }
   private cadence = new InputCadence();
   resetInputSession() {
     this.actions.reset(); this.telegraphs.clear();
     for (const views of [this.players, this.enemies, this.projectiles]) for (const v of views.values()) v.track.reset();
-    this.cancelDash(); this.cadence.reset(); this.replay.reset(); this.lastLocalServerTime = 0; this.suspendWalk(performance.now(), 100); }
+    this.cancelDash(); this.cadence.reset(); this.replay.reset(); this.suspendWalk(performance.now(), 100); }
   private sendInput(keys: MoveKeys, aim: number) {
     const now = performance.now();
     if (this.cadence.take(keys, aim, now)) {
@@ -635,7 +634,6 @@ export class GameScene extends Phaser.Scene {
       const wasDead = !!v.data.dead;
       if (isLocal) {
         const t = performance.now();
-        this.walkPreview.snapshot(t);
         if (this.dash.isActive && !ps.dead) {
           // Mid-roll snapshots are behind the local prediction; they keep the
           // stream marked alive but cannot move or sample the sprite.
@@ -643,17 +641,13 @@ export class GameScene extends Phaser.Scene {
         } else {
           if (this.dash.isActive) this.cancelDash();
           this.replay.sample(ps.q, ps.mt, s.now, t);
-          const move = Math.hypot(ps.x - v.tx, ps.y - v.ty);
-          const elapsed = Math.max(0, Math.min(MAX_SPAN_MS, s.now - this.lastLocalServerTime));
-          // A long packet gap can contain more than 44px of ordinary walking.
-          // Explicit blink/respawn FX still invalidate replay immediately.
-          const jump = move > 44 && (!ps.q || move > bridge.walkSpeed * elapsed / 1000 + 5);
-          if (wasDead !== !!ps.dead || jump) {
+          // Explicit blink/travel/respawn FX still move immediately. Ordinary
+          // authoritative drift is reconciled smoothly, never snapped back.
+          if (wasDead !== !!ps.dead) {
             this.suspendWalk(t, 220);
             v.sprite.setPosition(ps.x, ps.y);
           }
         }
-        this.lastLocalServerTime = s.now;
         const nd = Number(ps.nd);
         if (Number.isFinite(nd) && nd >= 0) this.nextDashAt = Math.max(this.nextDashAt, t + nd);
       }
@@ -1029,6 +1023,12 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "travel": {
+          if (m.user === localName && this.local) {
+            this.suspendWalk(performance.now(), 220);
+            this.local.sprite.setPosition(m.x2, m.y2);
+            this.local.tx = m.x2; this.local.ty = m.y2;
+            this.cameras.main.centerOn(m.x2, m.y2);
+          }
           this.burst(m.x, m.y - 10, 0x8fe9ff, 22, 170);
           const g = this.add.graphics().setDepth(4450);
           g.lineStyle(3, 0x8fe9ff, 0.8);
@@ -1183,22 +1183,14 @@ export class GameScene extends Phaser.Scene {
       const perf = performance.now();
       let dashing = false;
       if (isLocal && this.dash.isActive) {
-        if (this.dash.done(perf)) {
+        this.dash.step(v.sprite, mask(keys), bridge.walkSpeed, perf, this.stand);
+        if (this.dash.readyToHandoff(perf)) {
+          const snap = bridge.snapshot;
+          const ps = (snap?.players || []).find((p: any) => p.name === bridge.localName);
           this.cancelDash();
           this.suspendWalk(perf, 0);
-        } else {
-          this.dash.step(v.sprite, mask(keys), bridge.walkSpeed, perf, this.stand);
-          if (this.dash.readyToHandoff()) {
-            const snap = bridge.snapshot;
-            const ps = (snap?.players || []).find((p: any) => p.name === bridge.localName);
-            this.cancelDash();
-            this.suspendWalk(perf, 0);
-            if (ps && Number.isFinite(snap?.now)) this.replay.sample(ps.q, ps.mt, snap.now, perf);
-          } else dashing = true;
-        }
-      }
-      if (isLocal && !dashing && Math.hypot(v.tx - v.sprite.x, v.ty - v.sprite.y) > 240) {
-        v.sprite.setPosition(v.tx, v.ty);
+          if (ps && Number.isFinite(snap?.now)) this.replay.sample(ps.q, ps.mt, snap.now, perf);
+        } else dashing = true;
       }
       const f = 1 - Math.exp(-dt * (isLocal ? 20 : 12));
       let preview = false;

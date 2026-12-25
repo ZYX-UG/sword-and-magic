@@ -1,6 +1,6 @@
 {
   "name": "sword-and-magic",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "剑与魔法：同屏实时动作像素 RPG，Cloudflare Workers + Durable Objects",
   "type": "module",

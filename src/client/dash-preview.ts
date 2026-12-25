@@ -1,15 +1,16 @@
-// Presentation only: local roll prediction. The server still decides where
-// the dash ends, whether it is allowed, invulnerability and every hit.
+// Presentation only: local-first roll. The server still decides where the dash
+// ends, whether it is allowed, invulnerability and every hit. Prediction never
+// freezes because an ack/snapshot is late; when snapshots flow again the replay
+// layer smoothly reconciles to authority.
 type XY = { x: number; y: number };
 type Stand = (x: number, y: number) => boolean;
 
 export const DASH_MS = 170;
 export const DASH_SPEED = 520;
 export const DASH_COOLDOWN_MS = 1120;
-export const DASH_ACK_TIMEOUT_MS = 900;
-export const DASH_MAX_HOLD_MS = 2600;
-const SILENCE_MS = 1000;
-const MAX_WALK_STEP_MS = 120;
+// A live snapshot stream should take over by then even if the ack was rejected
+// or late; a completely silent link keeps walking locally.
+const HANDOFF_GRACE_MS = 1500;
 
 // Same 9px footprint / axis order as walk preview. Short substeps keep a
 // late frame from stepping through a corner.
@@ -67,22 +68,19 @@ export class DashPreview {
     this.lastSnapAt = receivedAt;
   }
 
-  // Hand off only once a snapshot generated after the server's dash ended has
-  // actually arrived. A snapshot generated mid-dash must not pull the preview back.
-  readyToHandoff() {
-    return this.active && this.ackAt !== undefined && this.lastSnapNow !== undefined &&
-      this.lastSnapNow >= this.ackAt + DASH_MS;
-  }
-
-  // No FX or post-dash snapshot in time: stop predicting, resume ordinary paths.
-  done(now: number) {
-    if (!this.active) return true;
-    if (now - this.startAt >= DASH_MAX_HOLD_MS) return true;
-    return this.ackAt === undefined && now - this.startAt >= DASH_ACK_TIMEOUT_MS;
+  // Prefer handoff on the first snapshot generated after the server's dash
+  // ended. If snapshots resumed after the roll but no ack arrived (rejected or
+  // lost FX), hand back to WalkReplay after a grace period for smooth repair.
+  readyToHandoff(now: number) {
+    if (!this.active) return false;
+    if (this.ackAt !== undefined && this.lastSnapNow !== undefined &&
+        this.lastSnapNow >= this.ackAt + DASH_MS) return true;
+    return this.lastSnapAt > this.startAt && now - this.startAt >= DASH_MS + HANDOFF_GRACE_MS;
   }
 
   // Advance the local sprite. Dash displacement and post-dash walking use wall
   // time, so smoothed Phaser deltas cannot slow the roll or leave it behind.
+  // Held input keeps moving after the roll even while the link is silent.
   step(p: XY, bits: number, walkSpeed: number, now: number, stand: Stand) {
     if (!this.active) return;
     const dashEnd = this.startAt + DASH_MS;
@@ -97,15 +95,11 @@ export class DashPreview {
     const from = this.walkAt;
     if (now <= from) return;
     this.walkAt = now;
-    // After the roll, keep walking locally while the server's post-roll
-    // snapshots are still in flight. Silence or no held direction never drifts.
-    if (now - this.lastSnapAt > SILENCE_MS) return;
     if (!bits || !(walkSpeed > 0)) return;
     const dx = (bits & 8 ? 1 : 0) - (bits & 4 ? 1 : 0);
     const dy = (bits & 2 ? 1 : 0) - (bits & 1 ? 1 : 0);
     const len = Math.hypot(dx, dy) || 1;
-    const seconds = Math.min(now - from, MAX_WALK_STEP_MS) / 1000;
-    const dist = walkSpeed * seconds;
+    const dist = walkSpeed * (now - from) / 1000;
     walkTo(p, p.x + dx / len * dist, p.y + dy / len * dist, stand);
   }
 }

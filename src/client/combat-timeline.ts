@@ -37,6 +37,13 @@ export class ServerTimeline {
     this.clockFloor = Math.max(this.clockFloor, this.offset + local + this.transit);
     return this.clockFloor;
   }
+  // How far behind "now" the client is rendering remote targets: one-way
+  // transit up to send + one-way transit back down + presentation buffer.
+  // Capped at the server's history rewind limit.
+  rewindMs() {
+    if (!Number.isFinite(this.offset)) return 0;
+    return Math.max(0, Math.min(300, Math.round(this.transit * 2 + this.delay)));
+  }
   renderTime(local: number) {
     if (!Number.isFinite(this.offset)) return -Infinity;
     const target = this.offset + local - this.delay;

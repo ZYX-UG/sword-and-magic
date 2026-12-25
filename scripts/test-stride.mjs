@@ -1,92 +1,153 @@
-// node scripts/test-stride.mjs — no network or long-running timers.
+// Node 24+: node scripts/test-stride.mjs
+// Server-clock input replay is the realtime render engine now. No movement
+// budget, no freeze after silence, bounded smooth error correction.
 import assert from "node:assert/strict";
-import { build } from "esbuild";
-import { WalkPreview } from "../src/client/walk-preview.ts";
 import { canStand, defaultFlags } from "../src/shared/map.ts";
-const js = (await build({entryPoints: ["src/client/walk-replay.ts"], bundle: true, write: false, format: "esm"})).outputFiles[0].contents;
-const { WalkReplay } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
-const w = new WalkReplay(), dt = 1/60, free = () => true, p = { x: 0, y: 0 };
-const step = (t, tx = 0) => w.step(p, tx, 0, 170, dt, t, free);
-const SPAN = 1400, SILENCE = 1000, RADIUS = 420;
-const neutral = w.sent(0,0), east = w.sent(8,60);
-assert.equal(w.sent(8,120), east); // lease/aim, not an additional edge
-assert(!step(120));
-w.sample(undefined,undefined,10000,150);
-assert(!step(150));
-w.sample(neutral,8000,8100,160);
-assert(!step(160)); // no confirmed movement: old 24px fallback
-w.sample(east,8020,8070,230);
-for (let i=0; i<50; i++) assert(step(230+i*1000/60,8.5));
-assert(p.x>150 && p.x<=8.5+170*SPAN/1000+1e-6);
-for(let t=1060;t<1800;t+=20) step(t,8.5);
-const held = p.x;
-for(let t=1800;t<2400;t+=20) step(t,8.5);
-assert.equal(p.x,held); // packet silence cannot move indefinitely
-assert(Math.abs(held-(8.5+170*(230+SILENCE-110)/1000))<0.01); // stops at last snapshot + 1s
-const west=w.sent(4,2420);
-w.sample(east,8020,9470,2440); step(2440,80);
-const last=p.x; step(2460,80); assert(p.x<last); // newer unconfirmed reversal
-const stop=w.sent(0,2480);
-w.sample(stop,9500,9500,2500);
-for(let t=2500;t<=3900;t+=1000/60) step(t,66);
-assert(Math.abs(p.x-66)<0.01); // confirmed stop converges
-w.suspend(3000,250); w.sample(west,8000,8290,3140); assert(!step(3150));
-w.reset(); w.sample(west,8000,8300,3500); assert(!step(3510)); // old session invalid
-const flags=defaultFlags(), stand=(x,y)=>canStand(x,y,9,flags);
-for(const speed of [120,150,293]) {
-  const walk=new WalkReplay(), foot={x:20,y:460};
-  let q;
-  for(let n=0;n<2000;n++) {
-    const t=n*1000/60;
-    if(n%12===0) q=walk.sent([1,8,2,5,9,6][(n/12)%6],t);
-    if(n%7===0) walk.sample(q,10000,10050,t);
-    walk.step(foot,20,460,speed,dt,t,stand);
-    assert(stand(foot.x,foot.y) && Math.hypot(foot.x-20,foot.y-460)<=Math.min(RADIUS,speed*SPAN/1000)+1e-6);
+import { build } from "esbuild";
+// walk-replay.ts uses an extensionless import for Vite; bundle it for Node.
+const bundled = (await build({ entryPoints: ["src/client/walk-replay.ts"], bundle: true, write: false, format: "esm", platform: "node" })).outputFiles[0].text;
+const { WalkReplay } = await import(`data:text/javascript;base64,${Buffer.from(bundled).toString("base64")}`);
+
+const free = () => true, ms = 1000 / 60, speed = 150;
+const near = (a, b, e = 2) => assert(Math.abs(a - b) < e, `${a} != ${b}`);
+const stepAt = (r, p, n, tx, ty, freeFn = free, extraDt = 0) =>
+  r.step(p, tx, ty, speed, ms / 1000 + extraDt, n, freeFn);
+
+// No acknowledged anchor yet: WalkReplay yields to local-first WalkPreview.
+{
+  const r = new WalkReplay(), p = { x: 0, y: 0 };
+  r.sent(8, 10);
+  assert(!r.step(p, 0, 0, speed, ms / 1000, 100, free));
+  assert.equal(p.x, 0);
+  r.suspend(50, 200);
+  assert(!r.step(p, 0, 0, speed, ms / 1000, 100, free));
+}
+
+// Neutral ack, then held input with no further ack: replay drives indefinitely.
+{
+  const r = new WalkReplay(), p = { x: 0, y: 0 };
+  r.sent(0, 0); // q1
+  r.sent(8, 20); // q2: hold east
+  r.sample(1, 10000, 10020, 40); // server ran q1 for 20ms; sourceAt=20
+  for (let i = 0; i < 120; i++) {
+    const n = 40 + i * ms;
+    assert(r.step(p, 0, 0, speed, ms / 1000, n, free));
   }
+  const last120 = 40 + 119 * ms;
+  near(p.x, (last120 - 20) * speed / 1000);
+  assert(p.x > 280, `2s held movement: ${p.x}`);
+  for (let i = 120; i < 600; i++) stepAt(r, p, 40 + i * ms, 0, 0);
+  const last600 = 40 + 599 * ms;
+  near(p.x, (last600 - 20) * speed / 1000);
+  assert(p.x > 1500, "no freeze after old silence/radius limits");
+
+  // Immediate held reversal (east → west) without waiting for an ack.
+  const T = 40 + 600 * ms;
+  r.sent(4, T);
+  let prev = p.x;
+  for (let i = 0; i < 12; i++) {
+    stepAt(r, p, T + (i + 1) * ms, 0, 0);
+    // Frame 0 holds position at the turnaround; west travel starts next frame.
+    if (i > 0) assert(p.x < prev, `reversal frame ${i} must move west`);
+    prev = p.x;
+  }
+  near(p.x, (T - 20) * speed / 1000 - 12 * ms * speed / 1000);
+  // Stop: settles at predicted stop position.
+  const Tstop = T + 200;
+  r.sent(0, Tstop);
+  for (let i = 0; i < 60; i++) stepAt(r, p, Tstop + i * ms, 0, 0);
+  const stopAt = (T - 20 - (Tstop - T)) * speed / 1000;
+  near(p.x, stopAt, 0.05);
 }
-console.log("PASS stride: optional ack, renewal, bounded progress, silence, reversal, stop, lifecycle and wall/cap invariants");
 
-
-// Ordinary old eastbound ack arrives during an unacknowledged turn west.
-// The authority circle moved ~17px: project only its ~9px overflow, never
-// snap all the way across the circle to the predicted eastbound target.
-const turn = new WalkReplay(), foot = { x: 619.8 - 250, y: 0 };
-const oldEast = turn.sent(8, 0); turn.sent(4, 560);
-turn.sample(oldEast, 10000, 10450, 760);
-assert(turn.step(foot, 619.8, 0, 170, 1/30, 780, free));
-assert(Math.abs(foot.x - (619.8 - 170*SPAN/1000)) < 1e-6);
-assert(Math.hypot(foot.x-619.8,foot.y) <= Math.min(RADIUS,170*SPAN/1000)+1e-6);
-console.log("PASS moving authority circle during an unconfirmed reversal: minimal projection");
-
-
-// Simulate a busy renderer: Phaser passes 16.7ms smoothed delta while actual
-// paint intervals span 70ms. With steady authority, keep the live stride rate.
-const busy=new WalkReplay(), slowFoot={x:0,y:0};
-const eastQ=busy.sent(8,0);
-for(let t=0;t<=1400;t+=70){
-  busy.sample(eastQ,3000,3000+t,t);
-  busy.step(slowFoot,t*.17,0,170,1/60,t,free);
+// Busy renderer: 70ms frames still track real elapsed time and speed.
+{
+  const r = new WalkReplay(), p = { x: 0, y: 0 };
+  r.sent(0, 0); r.sent(8, 20);
+  r.sample(1, 10000, 10020, 40);
+  let now = 50;
+  for (let i = 0; i < 20; i++, now += 70) {
+    r.step(p, 0, 0, speed, 1 / 60, now, free);
+  }
+  near(p.x, (now - 70 - 20) * speed / 1000, 0.2);
+  assert(p.x > 180, "wall-clock frames keep pace");
 }
-assert(Math.abs(slowFoot.x-238)<3, "smoothed Phaser delta must not permanently slow a held walk");
-console.log("PASS real elapsed display time despite a smoothed game delta");
 
-// The confirmed renderer owns the STOP. Later the quiet server has not yet
-// acknowledged a second start: the short preview must still see a new press.
-const firstStep = new WalkPreview(), ackWalk = new WalkReplay(), parked = {x:217.2,y:0};
-const compose = (t,dx) => {
-  const handled = ackWalk.step(parked,217.2,0,170,1/30,t,free);
-  return firstStep.step(parked,217.2,0,dx,0,170,1/30,t,free,handled);
-};
-firstStep.snapshot(0);
-const qLeft = ackWalk.sent(4,0);
-compose(33,-1); assert(parked.x<217.2);
-ackWalk.sample(qLeft,10000,10033,180); compose(180,-1);
-const qIdle = ackWalk.sent(0,730);
-ackWalk.sample(qIdle,10700,10730,780); firstStep.snapshot(780);
-for(let t=780;t<1350;t+=1000/30) compose(t,0);
-assert(Math.abs(parked.x-217.2)<0.01);
-ackWalk.sent(8,1350); compose(1350,1);
-assert(parked.x>=222, "restart after quiet STOP must move on this frame without an ack");
-for(let t=1380;t<2010;t+=1000/30) compose(t,1);
-assert(parked.x>300 && parked.x<=217.2+170*0.55+1e-6, "unconfirmed restart respects the 550ms lead cap");
-console.log("PASS confirmed stop -> parked world -> immediately preview the next unacknowledged start");
+// A fresh moving ack from authority continues seamlessly; each frame samples
+// its own q and the rendered sprite stays with the authoritative position.
+{
+  const r = new WalkReplay(), p = { x: 0, y: 0 };
+  r.sent(0, 0); r.sent(8, 20);
+  let f = 0, lastNow = 0;
+  for (let now = 50; now <= 1500; now += 70, f++) {
+    r.sample(2, 3000, 3000 + now, now); // authority moving since client t=20
+    const tx = (now - 20) * speed / 1000;
+    assert(r.step(p, tx, 0, speed, 1 / 60, now, free));
+    // Initial 4.5px lead converges within a few frames; after that tracking is tight.
+    if (f >= 4) near(p.x, tx, 1.5);
+    else assert(p.x > 0);
+    lastNow = now;
+  }
+  near(p.x, (lastNow - 20) * speed / 1000, 1.5);
+  assert(p.x > 200);
+}
+
+// Server rejects/rolls back the walk: correction is bounded and monotonic,
+// never a teleport, then replay goes quiet for the generic idle path.
+{
+  const r = new WalkReplay(), p = { x: 0, y: 0 };
+  r.sent(0, 0); r.sent(8, 20);
+  r.sample(1, 5000, 5020, 40);
+  for (let n = 40; n <= 1000; n += ms) r.step(p, 0, 0, speed, ms / 1000, n, free);
+  near(p.x, (1000 - 20) * speed / 1000, 2);
+  r.sent(0, 1000); // stop edge
+  for (let i = 1; i <= 6; i++) r.step(p, 0, 0, speed, ms / 1000, 1000 + i * ms, free);
+  near(p.x, (1000 - 20) * speed / 1000, 2);
+  const before = p.x;
+  // Server confirms stop q=3 but authority tx=0 (walk was refused).
+  let n = 1000 + 7 * ms, prev = before, maxStep = 0;
+  for (let i = 0; i < 100; i++, n += ms) {
+    r.sample(3, 6000, 6980, n - 40);
+    r.step(p, 0, 0, speed, ms / 1000, n, free);
+    const moved = prev - p.x;
+    assert(moved >= -0.01, "correction must not overshoot");
+    maxStep = Math.max(maxStep, moved);
+    prev = p.x;
+  }
+  assert(maxStep <= Math.max(140, speed * 1.6) * ms / 1000 + speed * ms / 1000 * 1.5 + 1.2, `teleport: ${maxStep}`);
+  near(p.x, 0, 0.02);
+  assert(!r.step(p, 0, 0, speed, ms / 1000, n + 500, free), "quiet idle releases to generic interpolation");
+}
+
+// Wall-sliding stays legal every frame, including reversals on a real map.
+{
+  const r = new WalkReplay(), p = { x: 20, y: 460 }, flags = defaultFlags();
+  const field = (x, y) => canStand(x, y, 9, flags);
+  r.sent(0, 0); r.sent(4, 10); // hold west
+  r.sample(1, 8000, 8010, 20);
+  let n = 30;
+  for (let i = 0; i < 240; i++, n += ms) {
+    if (i === 120) r.sent(2, n); // then south, sliding along whatever blocks west
+    r.step(p, 20, 460, speed, ms / 1000, n, field);
+    assert(field(p.x, p.y), `illegal position at frame ${i}: ${p.x},${p.y}`);
+  }
+  assert(p.y > 470, "wall slide should progress south");
+}
+
+// Reset/suspend drop anchors; stale q cannot revive a session.
+{
+  const r = new WalkReplay(), p = { x: 0, y: 0 };
+  r.sent(0, 0); r.sent(8, 20); r.sample(1, 10000, 10020, 40);
+  assert(r.step(p, 0, 0, speed, ms / 1000, 60, free));
+  r.reset();
+  const frozen = p.x;
+  assert(frozen > 0 && frozen < 2, `first frame correction must be smooth: ${frozen}`);
+  assert(!r.step(p, 0, 0, speed, ms / 1000, 80, free));
+  near(p.x, frozen, 1e-9);
+  r.sent(8, 100); r.sample(r.sent(8, 100), 11000, 11100, 120);
+  r.suspend(200, 300);
+  assert(!r.step(p, 0, 0, speed, ms / 1000, 250, free));
+  r.sample(r.sent(8, 510), 12000, 12410, 520);
+  assert(r.step(p, 0, 0, speed, ms / 1000, 530, free));
+}
+console.log("PASS replay: unbounded hold, reversal, stop, busy frames, moving ack, rollback, walls, reset");
