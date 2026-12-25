@@ -1,4 +1,5 @@
 """Optional local browser smoke: pip install playwright; playwright install chromium."""
+from snapshot_probe import SnapshotProbe
 import json
 import os
 import time
@@ -22,7 +23,11 @@ with sync_playwright() as pw:
 
     def wire(ws):
         ws.on("framesent", lambda data: tx.append(json.loads(data)))
-        ws.on("framereceived", lambda data: rx.append(json.loads(data)))
+        probe = SnapshotProbe()
+        def received(data):
+            msg = json.loads(data)
+            rx.append(probe.read(msg) or msg)
+        ws.on("framereceived", received)
 
     page.on("websocket", wire)
     page.goto(url)

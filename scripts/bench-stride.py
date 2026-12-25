@@ -20,7 +20,7 @@ with sync_playwright() as pw:
       send(data){if(d.record){const m=JSON.parse(data);if(m.t==='input')d.inputs.push([performance.now(),m.keys,m.q])}
         if(!d.up)return super.send(data);setTimeout(()=>{if(this.readyState===1)super.send(data)},d.up)}
       set onmessage(fn){super.onmessage=ev=>{
-        const f=()=>{let t=performance.now();fn.call(this,ev);if(d.record&&ev.data.startsWith('{"t":"s",'))d.recv.push([t,performance.now()-t,ev.data.length]);};
+        const f=()=>{let t=performance.now();fn.call(this,ev);if(d.record&&(ev.data.startsWith('{"t":"s",')||ev.data.startsWith('{"t":"sd",')))d.recv.push([t,performance.now()-t,ev.data.length]);};
         if(!d.down)return f();
         let t=performance.now(),due=t+d.down;
         if(d.burst){let phase=(t-d.start)%d.gap;if(phase<d.burst)due+=d.burst-phase}

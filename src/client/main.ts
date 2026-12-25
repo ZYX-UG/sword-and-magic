@@ -1,3 +1,4 @@
+import { SnapshotReceiver, NEED_FULL } from "../shared/snapshot-wire";
 import { sequenced } from "../shared/economy-command";
 import "./style.css";
 import Phaser from "phaser";
@@ -340,8 +341,9 @@ function connect() {
   if (!username) return;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const sock = new WebSocket(`${proto}//${location.host}/ws`);
+  const sock = new WebSocket(`${proto}//${location.host}/ws?snap=1`);
   socket = sock; economyStream = ""; economySeq = 0;
+  const receiver = new SnapshotReceiver();
   const dialingAt = performance.now();
   let heartbeat = 0, waitingForPong = false, pingAt = 0;
   sock.onopen = () => {
@@ -393,6 +395,12 @@ function connect() {
         waitingForPong = true; pingAt = performance.now();
         sock.send('{"t":"ping"}'); // exact auto-response pair; does not wake a parked world
       }, 45_000);
+    }
+    if (msg.t === "s" || msg.t === "sd") {
+      const state = receiver.read(msg);
+      if (state === NEED_FULL) { if (sock.readyState === WebSocket.OPEN) sock.send('{"t":"snapshotFull"}'); return; }
+      if (!state) return;
+      msg = state;
     }
     onMessage(msg);
   };
