@@ -30,12 +30,15 @@ export class WalkPreview {
 
   // True when this visual step replaces the old "follow last snapshot" lerp.
   step(p: XY, tx: number, ty: number, dx: number, dy: number, speed: number,
-       dt: number, now: number, stand: Stand): boolean {
+       dt: number, now: number, stand: Stand, handledByReplay = false): boolean {
     const moving = dx !== 0 || dy !== 0;
-    if (now < this.until || !(speed > 0)) return false;
+    if (now < this.until || !(speed > 0)) return handledByReplay;
     if (moving && !this.walking) this.started = now;
     if (!moving && this.walking) this.stopped = now;
     this.walking = moving;
+    // Replay owns the sprite on confirmed frames, but must never hide a lift
+    // from the fallback. Otherwise the next unconfirmed start looks stale.
+    if (handledByReplay) return true;
     // A parked world need not send idle snapshots. Permit a short start, not
     // an unbounded extrapolation if the connection is silent.
     const cap = Math.min(24, speed * MAX_LEAD_MS / 1000);

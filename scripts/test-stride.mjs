@@ -1,6 +1,7 @@
 // node scripts/test-stride.mjs — no network or long-running timers.
 import assert from "node:assert/strict";
 import { build } from "esbuild";
+import { WalkPreview } from "../src/client/walk-preview.ts";
 import { canStand, defaultFlags } from "../src/shared/map.ts";
 const js = (await build({entryPoints: ["src/client/walk-replay.ts"], bundle: true, write: false, format: "esm"})).outputFiles[0].contents;
 const { WalkReplay } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
@@ -65,3 +66,24 @@ for(let t=0;t<=1400;t+=70){
 }
 assert(Math.abs(slowFoot.x-238)<3, "smoothed Phaser delta must not permanently slow a held walk");
 console.log("PASS real elapsed display time despite a smoothed game delta");
+
+// The confirmed renderer owns the STOP. Later the quiet server has not yet
+// acknowledged a second start: the short preview must still see a new press.
+const firstStep = new WalkPreview(), ackWalk = new WalkReplay(), parked = {x:217.2,y:0};
+const compose = (t,dx) => {
+  const handled = ackWalk.step(parked,217.2,0,170,1/30,t,free);
+  return firstStep.step(parked,217.2,0,dx,0,170,1/30,t,free,handled);
+};
+firstStep.snapshot(0);
+const qLeft = ackWalk.sent(4,0);
+compose(33,-1); assert(parked.x<217.2);
+ackWalk.sample(qLeft,10000,10033,180); compose(180,-1);
+const qIdle = ackWalk.sent(0,730);
+ackWalk.sample(qIdle,10700,10730,780); firstStep.snapshot(780);
+for(let t=780;t<1350;t+=1000/30) compose(t,0);
+assert(Math.abs(parked.x-217.2)<0.01);
+ackWalk.sent(8,1350); compose(1350,1);
+assert(parked.x>=222, "restart after quiet STOP must move on this frame without an ack");
+for(let t=1380;t<2010;t+=1000/30) compose(t,1);
+assert(parked.x>240 && parked.x<=241.200001, "unconfirmed restart still respects 24px cap");
+console.log("PASS confirmed stop -> parked world -> immediately preview the next unacknowledged start");

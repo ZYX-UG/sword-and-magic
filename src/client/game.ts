@@ -939,10 +939,13 @@ export class GameScene extends Phaser.Scene {
         v.sprite.setPosition(v.tx, v.ty);
       }
       const f = 1 - Math.exp(-dt * (isLocal ? 20 : 12));
-      const preview = isLocal && bridge.enabled && !v.data.dead && this.facingByTouch &&
-        touchLayout.matches && !this.held.size &&
-        (this.replay.step(v.sprite, v.tx, v.ty, bridge.walkSpeed, dt, performance.now(), this.stand) ||
-         this.walkPreview.step(v.sprite, v.tx, v.ty, this.stickX, this.stickY, bridge.walkSpeed, dt, performance.now(), this.stand));
+      let preview = false;
+      if (isLocal && bridge.enabled && !v.data.dead && this.facingByTouch && touchLayout.matches && !this.held.size) {
+        const frameAt = performance.now();
+        const replayed = this.replay.step(v.sprite, v.tx, v.ty, bridge.walkSpeed, dt, frameAt, this.stand);
+        preview = this.walkPreview.step(v.sprite, v.tx, v.ty, this.stickX, this.stickY,
+          bridge.walkSpeed, dt, frameAt, this.stand, replayed);
+      }
       if (!preview) {
         v.sprite.x += (v.tx - v.sprite.x) * f;
         v.sprite.y += (v.ty - v.sprite.y) * f;
