@@ -46,6 +46,7 @@ interface PlayerData {
   bossClears: string[];
   waygates: string[];
   bounty?: BountyState;
+  firstFireball?: boolean; // private, personal onboarding milestone
   arenaRating: number;
   arenaWins: number;
   arenaLosses: number;
@@ -70,6 +71,7 @@ interface P extends PlayerData {
   inputUntil: number;
   moveQ?: number;
   moveAt?: number;
+  nextPartyMark?: number;
   duelWith: string | null;
   tradeId: string | null;
   partyId: string | null;
@@ -223,7 +225,9 @@ interface Trade {
 }
 
 const SESSION_MS = 7 * 24 * 3600 * 1000;
-const MAX_PARTY = 4;
+const MAX_PARTY = 5;
+const PARTY_MARK_TTL_MS = 12_000;
+const PARTY_MARK_COOLDOWN_MS = 3_000;
 const MAX_CHAT = 120;
 const WORLD_ID = "world";
 
@@ -343,7 +347,7 @@ export class World extends DurableObject {
     const equipped: Equipment = {};
     STARTER_ITEMS.forEach((s, i) => { equipped[s.slot] = inventory[i].uid; });
     return {
-      x: SPAWN_POS.x, y: SPAWN_POS.y, inventory, equipped, gold: 30, opened: [],
+      x: SPAWN_POS.x, y: SPAWN_POS.y, inventory, equipped, gold: 30, opened: [], firstFireball: false,
       checkpoint: { x: SHRINE_POS.x, y: SHRINE_POS.y }, bossKills: 0,
       bossClears: [], waygates: ["village"], bounty: makeBounty(0), arenaRating: 1000, arenaWins: 0, arenaLosses: 0,
     };
@@ -613,6 +617,9 @@ export class World extends DurableObject {
     data.bossKills ||= 0;
     data.bossClears ||= [];
     if (!data.bossClears.length && data.bossKills > 0) data.bossClears.push("boss");
+    // Existing veterans should not be sent back to their first spell; a new character
+    // in an already-cleared world must still learn independently of shared flags.
+    data.firstFireball ??= data.bossClears.length > 0;
     data.waygates ||= ["village"];
     if (!data.waygates.length) data.waygates.push("village");
     const rating = Number(data.arenaRating);
@@ -647,6 +654,7 @@ export class World extends DurableObject {
         inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
         opened: p.opened, checkpoint: p.checkpoint, bossKills: p.bossKills,
         bossClears: p.bossClears, waygates: p.waygates, bounty: p.bounty,
+        firstFireball: !!p.firstFireball,
         arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
       } satisfies PlayerData);
       if (data !== this.saved.get(p)) {
@@ -683,7 +691,7 @@ export class World extends DurableObject {
     return {
       t: "sync", inventory: p.inventory, equipped: p.equipped, gold: Math.floor(p.gold),
       opened: p.opened, stats: p.stats, hp: Math.round(p.hp), mp: Math.round(p.mp),
-      checkpoint: p.checkpoint, bossKills: p.bossKills, bounty: p.bounty, party: this.partyViewForPlayer(p),
+      firstFireball: !!p.firstFireball, checkpoint: p.checkpoint, bossKills: p.bossKills, bounty: p.bounty, party: this.partyViewForPlayer(p),
       bossClears: p.bossClears, waygates: p.waygates,
       arenaRating: p.arenaRating, arenaWins: p.arenaWins, arenaLosses: p.arenaLosses,
     };
@@ -1650,6 +1658,11 @@ export class World extends DurableObject {
     const power = sp.power * p.stats.spellPower;
     if (sp.type === "fireball") {
       this.spawnProjectile(p.name, "fireball", p.x + Math.cos(p.aim) * 18, p.y + Math.sin(p.aim) * 18, p.aim, 370, power, p.stats.crit, false, 1.9, 8);
+      // Only a successful authoritative cast completes the guide, not a tap, equip, or world gate.
+      if (!p.firstFireball && p.opened.includes("forest1")) {
+        p.firstFireball = true;
+        this.savePlayer(p);
+      }
       this.broadcast({ t: "fx", kind: "cast", user: p.name, spell: "fireball", x: p.x, y: p.y, aim: p.aim });
     } else if (sp.type === "heal") {
       const healed = Math.min(p.stats.maxHp - p.hp, power);
@@ -1881,6 +1894,7 @@ export class World extends DurableObject {
       if (!body) return;
       const party = p.partyId ? this.parties.get(p.partyId) : null;
       if (!party) { this.toast(p.name, "你不在队伍中"); return; }
+      if (msg.partyId !== undefined && msg.partyId !== party.id) { this.toast(p.name, "队伍已变化，消息未发送"); return; }
       for (const m of party.members) if (this.players.has(m)) this.sendTo(m, { t: "chat", from: p.name, text: body, channel: "party" });
       return;
     }
@@ -1903,7 +1917,7 @@ export class World extends DurableObject {
 
   private partyView(party: Party) {
     return {
-      id: party.id, leader: party.leader,
+      id: party.id, leader: party.leader, maxMembers: MAX_PARTY, markers: true,
       members: party.members.map((name) => {
         const p = this.players.get(name);
         return { name, hp: p ? Math.round(p.hp) : 0, maxHp: p ? p.stats.maxHp : 0, online: !!p, dead: p?.dead ?? true };
@@ -1931,6 +1945,20 @@ export class World extends DurableObject {
 
   private handleParty(p: P, msg: any, now: number) {
     const action = String(msg.action || "");
+    if (action === "mark") {
+      const group = p.partyId ? this.parties.get(p.partyId) : null;
+      if (!group || msg.partyId !== group.id || !group.members.includes(p.name) ||
+          (msg.kind !== "gather" && msg.kind !== "danger") || now < (p.nextPartyMark || 0)) return;
+      // No client-supplied sender, audience, world coordinates, expiration or broadcast rate.
+      // Optional map clicks are discrete map tiles. Omit both to mark your own current tile.
+      const self = msg.tx === undefined && msg.ty === undefined;
+      const tx = self ? Math.floor(p.x / TILE) : msg.tx, ty = self ? Math.floor(p.y / TILE) : msg.ty;
+      if (!Number.isInteger(tx) || !Number.isInteger(ty) || tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) return;
+      p.nextPartyMark = now + PARTY_MARK_COOLDOWN_MS;
+      const mark = { t: "partyMark", partyId: group.id, from: p.name, kind: msg.kind, tx, ty, expiresAt: now + PARTY_MARK_TTL_MS };
+      for (const member of group.members) this.sendTo(member, mark);
+      return;
+    }
     if (action === "invite") {
       const target = this.players.get(String(msg.target || ""));
       if (!target || target === p) { this.toast(p.name, "目标不在线"); return; }
@@ -1938,7 +1966,8 @@ export class World extends DurableObject {
       if (p.partyId) {
         const party = this.parties.get(p.partyId);
         if (!party) { this.toast(p.name, "队伍状态异常"); return; }
-        if (party.members.length >= MAX_PARTY) { this.toast(p.name, "队伍已满（最多 4 人）"); return; }
+        if (party.leader !== p.name) { this.toast(p.name, "只有队长可以邀请"); return; }
+        if (party.members.length >= MAX_PARTY) { this.toast(p.name, `队伍已满（最多 ${MAX_PARTY} 人）`); return; }
       }
       this.partyInvites.set(target.name, { from: p.name, partyId: p.partyId || "", at: now });
       this.sendTo(target.name, { t: "partyInvite", from: p.name });
@@ -1947,12 +1976,15 @@ export class World extends DurableObject {
     }
     if (action === "accept") {
       const inv = this.partyInvites.get(p.name);
-      if (!inv) { this.toast(p.name, "邀请已过期"); return; }
+      if (!inv || now - inv.at > 30000) { this.partyInvites.delete(p.name); this.toast(p.name, "邀请已过期"); return; }
       this.partyInvites.delete(p.name);
       if (p.partyId) { this.toast(p.name, "你已有队伍"); return; }
       const inviter = this.players.get(inv.from);
       if (!inviter) { this.toast(p.name, "邀请者已离线"); return; }
       let party = inviter.partyId ? this.parties.get(inviter.partyId) : null;
+      if ((inv.partyId && party?.id !== inv.partyId) || (party && party.leader !== inviter.name)) {
+        this.toast(p.name, "邀请者的队伍已变化，请重新邀请"); return;
+      }
       if (!party) {
         party = { id: `p${this.seq++}`, leader: inviter.name, members: [inviter.name] };
         this.parties.set(party.id, party);

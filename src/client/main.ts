@@ -10,6 +10,7 @@ import type { WorldFlags } from "../shared/map";
 import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./textures";
 import { sfx } from "./audio";
+import { createFieldParty } from "./field-party";
 import { motionDiag } from "./motion-diagnostics";
 import { bindThumbs, touchLayout } from "./touch";
 
@@ -40,6 +41,8 @@ let opened: string[] = [];
 let bossKills = 0;
 let bounty: any = null;
 let party: any = null;
+let firstFireball = false;
+const fieldParty = createFieldParty(send, text => toast(text), drawMinimap);
 let trade: any = null;
 let market: any[] = [];
 let marketSales: any[] = [];
@@ -120,7 +123,7 @@ let resetThumbs = () => {};
 function setFieldPanel(panel: FieldPanel) {
   fieldPanel = touchLayout.matches ? panel : null;
   $("hud").dataset.panel = fieldPanel || "";
-  if (fieldPanel === "menu") drawMinimap();
+  if (fieldPanel === "menu") drawMinimap(); else fieldParty.cancelPick();
   $("menuToggle").setAttribute("aria-expanded", String(fieldPanel === "menu"));
   $("chatToggle").setAttribute("aria-expanded", String(fieldPanel === "chat"));
   if (fieldPanel !== "chat" && document.activeElement === $("chatInput")) $("chatInput").blur();
@@ -213,6 +216,7 @@ function boot() {
 }
 
 function bindUI() {
+  fieldParty.bind();
   document.querySelectorAll<HTMLElement>("[data-open]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const kind = btn.dataset.open!;
@@ -241,7 +245,10 @@ function bindUI() {
   touchLayout.addEventListener("change", () => setFieldPanel(null));
   const submitChat = () => {
     const text = chatInput.value.trim();
-    if (text) send({ t: "chat", text });
+    if (text) {
+      const msg = fieldParty.chatPacket(text);
+      if (!msg || !send(msg)) return;
+    }
     chatInput.value = "";
     chatInput.blur();
     setFieldPanel(null);
@@ -302,7 +309,7 @@ function showAuth(reason: string) {
   connected = false;
   closeModal();
   clearInvites();
-  party = null; trade = null; bridge.snapshot = snapshot = null; wasDead = false;
+  party = null; firstFireball = false; fieldParty.reset(); trade = null; bridge.snapshot = snapshot = null; wasDead = false;
   marketSales = []; arenaBoard = [];
   $("hud").classList.add("hidden");
   $("auth").classList.remove("hidden");
@@ -379,6 +386,7 @@ function connect() {
 function onMessage(msg: any) {
   switch (msg.t) {
     case "welcome":
+      fieldParty.syncClock(msg.now);
       reconnectAttempts = 0;
       bridge.scene?.resetInputSession();
       username = msg.you || msg.name;
@@ -422,6 +430,7 @@ function onMessage(msg: any) {
     case "toast":
       toast(String(msg.msg ?? ""));
       break;
+    case "partyMark": fieldParty.receive(msg); break;
     case "party":
       party = msg.party || null;
       renderParty();
@@ -452,6 +461,9 @@ function onMessage(msg: any) {
     case "fx": {
       bridge.scene?.playFx(msg);
       if (msg.user === username) {
+        if (msg.kind === "cast" && msg.spell === "fireball" && opened.includes("forest1") && !firstFireball) {
+          firstFireball = true; updateHud();
+        }
         if (msg.kind === "dash") dashReadyAt = Date.now() + 1000;
         if (msg.kind === "cast" || msg.kind === "heal" || msg.kind === "blink" || msg.kind === "chain" || msg.kind === "novaSpell") {
           const inst = inventory.find((i) => i.uid === equipped.spell);
@@ -485,6 +497,7 @@ function applySync(msg: any) {
   if (typeof msg.arenaRating === "number") arenaRating = msg.arenaRating;
   if (typeof msg.arenaWins === "number") arenaWins = msg.arenaWins;
   if (typeof msg.arenaLosses === "number") arenaLosses = msg.arenaLosses;
+  if (typeof msg.firstFireball === "boolean") firstFireball = msg.firstFireball;
   bounty = msg.bounty || null;
   if ("party" in msg) { party = msg.party || null; renderParty(); }
   bridge.opened = [...opened];
@@ -542,8 +555,14 @@ function updateHud() {
     bossBar.classList.add("hidden");
   }
 
-  let hint: string;
-  if (!opened.includes("forest1")) hint = "目标：往南进入迷雾森林，找到宝箱按 E 打开，拿到火球术。";
+  let hint: string, step = 0, brief = "";
+  if (!firstFireball && !opened.includes("forest1")) {
+    step=1; brief="去村南森林西侧，靠近宝箱点「交互」。"; hint="目标：往南进入迷雾森林，找到西侧宝箱按 E 打开，拿到火球术。";
+  } else if (!firstFireball && spInst?.itemId !== "fireball" && inventory.some(i => i.itemId === "fireball")) {
+    step=2; brief="菜单 → 背包，给法术槽装备「火球术」。"; hint="练习 2/3：打开背包，在火球术条目点「装备」。";
+  } else if (!firstFireball && spInst?.itemId === "fireball") {
+    step=3; brief="轻点空地瞄准，点「施法」试一次火球。"; hint="练习 3/3：瞄准空地，施放一次火球（Q / 右键）。";
+  }
   else if (!flags.vines) hint = "目标：到东边遗迹入口，用法术烧开藤蔓（Q / 右键）。";
   else if (!bossClears.includes("boss")) hint = "目标：穿过遗迹，在深处击败“遗迹守卫·摩洛克”。";
   else if (!flags.mireGate) hint = "目标：沿村南林道进入腐沼湿地，找到腐沼图腾按 E 转动，退去南部荆棘。";
@@ -551,6 +570,7 @@ function updateHud() {
   else if (!(flags.seal1 && flags.seal2 && flags.seal3)) hint = "目标：从古树秘境东侧进入龙眠洞窟，按 E 点亮三座符文石柱。";
   else if (!bossClears.includes("caveboss")) hint = "目标：穿过符文门，在龙眠洞窟深处击败“地脉守卫·泰坦”。";
   else hint = "主线完成！可挑战竞技场、拍卖行，或刷装备尝试不同构筑。";
+  fieldParty.guide(step, brief);
   if (touchLayout.matches) hint = hint.replace("按 E", "点「交互」").replace("（Q / 右键）", "（点「施法」）");
   if ($("questHint").textContent !== hint) $("questHint").textContent = hint;
   drawMinimap();
@@ -616,8 +636,12 @@ function drawMinimap() {
   for (const p of snapshot?.players || []) {
     if (p.dead) continue;
     if (p.name === username) dot(p.x, p.y, "#ffe066", 4, "#000");
-    else dot(p.x, p.y, "#7fe7ff", 3, "#000");
+    else if (fieldParty.member(p.name)) {
+      dot(p.x, p.y, "#9cf4c7", 5, "#213a3a");
+      dot(p.x, p.y, "#203e38", 1, "#e5ffe7");
+    } else dot(p.x, p.y, "#7fe7ff", 3, "#000");
   }
+  fieldParty.draw(ctx, s);
 }
 
 function renderGearMini() {
@@ -654,11 +678,12 @@ function updateChatClock() {
 }
 
 function renderParty() {
+  fieldParty.setParty(party);
   const box = $("partyHud");
   box.innerHTML = "";
   if (!party || !Array.isArray(party.members)) return;
   const wrap = el("div", "party-panel");
-  wrap.appendChild(el("div", "party-title", `队伍 ${party.members.length}/4`));
+  wrap.appendChild(el("div", "party-title", `队伍 ${party.members.length}/${party.maxMembers ?? 4}`));
   for (const m of party.members) {
     const row = el("div", "party-member");
     const label = `${m.name}${m.name === username ? "（我）" : ""}${m.name === party.leader ? " ★" : ""}`;
@@ -853,7 +878,7 @@ function renderSocial() {
   const body = $("modalBody");
   body.innerHTML = "";
   const others = online.filter((n) => n !== username);
-  body.appendChild(el("p", "hint", "同一片大世界。组队最多 4 人；交易需要靠近对方；决斗在村外或竞技场进行，死亡不会掉落装备。"));
+  body.appendChild(el("p", "hint", "同一片大世界。组队最多 5 人；交易需要靠近对方；决斗在村外或竞技场进行，死亡不会掉落装备。"));
   const cols = el("div", "social-cols");
 
   const onlineCol = el("section", "inv-col");
@@ -881,7 +906,7 @@ function renderSocial() {
   const partyCol = el("section", "inv-col");
   partyCol.appendChild(el("h3", "", "我的队伍"));
   if (party && Array.isArray(party.members)) {
-    partyCol.appendChild(el("p", "muted", `队长：${party.leader} · 成员 ${party.members.length}/4`));
+    partyCol.appendChild(el("p", "muted", `队长：${party.leader} · 成员 ${party.members.length}/${party.maxMembers ?? 4}`));
     const plist = el("div", "player-list");
     for (const m of party.members) {
       const row = el("div", "player-row");
@@ -1192,7 +1217,7 @@ function renderHelp() {
     </ul>
     <h3>社交</h3>
     <ul>
-      <li><b>组队</b>：社交面板邀请在线玩家，最多 4 人，队伍共享 Boss 奖励（在线队友）；组队击败精英时，每多一名在线队员，所有在线队员额外获得 +20% 金币（最多 +60%）。</li>
+      <li><b>组队</b>：社交面板邀请在线玩家，最多 5 人，队伍共享 Boss 奖励（在线队友）；组队击败精英时，每多一名在线队员，所有在线队员额外获得 +20% 金币（最多 +60%）。</li>
       <li><b>交易</b>：需要靠近对方（同屏），双方放入物品与金币并各自确认后成交；修改报价会取消确认。</li>
       <li><b>拍卖行</b>：全服寄售，48 小时有效，成交扣 5% 手续费，可随时下架收回；面板下方可查看最近 20 条成交记录（买家、卖家、价格与卖家到账）。</li>
       <li><b>决斗</b>：村外或竞技场向玩家发起，接受后即可互相造成伤害，死亡不会掉落装备；进入安全区会中止决斗。</li>
