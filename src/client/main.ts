@@ -544,6 +544,7 @@ function applySync(msg: any) {
   bridge.walkSpeed = stats.speed;
   bridge.weaponCd = stats.cd ?? 0.5;
   bridge.spellId = inventory.find((i) => i.uid === equipped.spell)?.itemId ?? null;
+  bridge.stats = stats;
   if (typeof msg.hp === "number") hp = msg.hp;
   if (typeof msg.mp === "number") mp = msg.mp;
   opened = Array.isArray(msg.opened) ? msg.opened : [];

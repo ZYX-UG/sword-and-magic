@@ -40,8 +40,8 @@ for(const p of [a,b]){
  assert.equal((await until(p,m=>m.kind==="cast"&&m.aid===3)).user,a.username);
 }
 await sleep(200);for(const p of [a,b]) {
- assert.equal(p.events.filter(m=>m.aid===1).length,1);
- assert.equal(p.events.filter(m=>m.aid===3).length,1);
+ assert.equal(p.events.filter(m=>(m.kind==="swing"||m.kind==="cast")&&m.aid===1).length,1);
+ assert.equal(p.events.filter(m=>(m.kind==="swing"||m.kind==="cast")&&m.aid===3).length,1);
  assert.equal(p.events.filter(m=>m.aid===2||m.aid===4).length,0);
 }
 b.ws.send(JSON.stringify({t:"attack",aim:0}));assert(!("aid" in await until(b,m=>m.kind==="swing"&&m.user===b.username)));

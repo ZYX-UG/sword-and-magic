@@ -2,6 +2,7 @@ import { sequenced, type EconomyOp } from "../shared/economy-command";
 import { lane, MessageBudget } from "./socket-policy";
 import { SnapshotStream } from "./snapshot-stream";
 import { PositionHistory, clampLag } from "../shared/lag-comp";
+import { knockbackImpulse, meleeHitTest } from "../shared/combat-assist";
 import { DurableObject } from "cloudflare:workers";
 import { neutral, mask, TICK_MS, MOVE_LEASE_MS, STILL_MS, SAVE_MS, WATCHDOG_MS } from "../shared/cadence";
 import {
@@ -177,6 +178,9 @@ interface Enemy {
   dead: boolean;
   respawnAt: number;
   nextAttack: number;
+  windupUntil: number;
+  windupKind: "melee" | "ranged" | "bossMelee" | null;
+  windupAng: number;
   kx: number;
   ky: number;
   bossScaled: boolean;
@@ -555,6 +559,7 @@ export class World extends DurableObject {
           Math.max(p.invulnUntil, p.nextSpell, p.nextAttack, p.nextDash, p.dashUntil) > now) return false;
     }
     return this.enemies.every(e => !e.dead && !e.summonedBy && !e.engaged && !e.bossScaled &&
+      !e.windupKind &&
       e.hp === e.maxHp && e.shield === e.maxShield && Math.hypot(e.x - e.homeX, e.y - e.homeY) <= 6 &&
       Math.abs(e.kx) <= 1 && Math.abs(e.ky) <= 1 && ![...e.damagers.values()].some(t => now - t < 30_000) &&
       Math.max(e.stunUntil, e.slowUntil, e.nextAttack, e.castUntil, e.nextSummonAt) <= now);
@@ -1069,6 +1074,7 @@ export class World extends DurableObject {
         maxHp, hp: maxHp, speed: def.speed, dmg: Math.round(def.dmg * (elite ? 1.12 : 1)), range: def.range,
         cd: def.cd, aggro: def.aggro, leash: def.leash, respawn: def.respawn, gold: def.gold,
         radius: def.radius, dead: false, respawnAt: 0, nextAttack: 0, kx: 0, ky: 0,
+        windupUntil: 0, windupKind: null, windupAng: 0,
         bossScaled: false, nextSpecialAt: 0, damagers: new Map(),
         affix: s.affix ?? null, elite, summonedBy: null, expiresAt: 0,
         shield: maxShield, maxShield, shieldAt: 0, stunUntil: 0, aim: 0, nextSummonAt: 0,
@@ -1272,6 +1278,7 @@ export class World extends DurableObject {
           e.slowUntil = 0; e.slowFactor = 0;
           e.nextSlamAt = 0; e.nextBreathAt = 0; e.nextOrbsAt = 0; e.nextAddsAt = 0;
           e.nextAttack = 0;
+          e.windupUntil = 0; e.windupKind = null; e.windupAng = 0;
           e.bossScaled = false; e.nextSpecialAt = 0; e.kx = 0; e.ky = 0;
           e.damagers.clear();
         }
@@ -1322,13 +1329,19 @@ export class World extends DurableObject {
         e.shield = Math.min(e.maxShield, e.shield + e.maxShield * 0.14 * dt);
       }
 
+      // 普攻/远程先进入前摇；眩晕会打断，蓄力结束后再结算，给走位与翻滚留出反应时间。
+      if (e.windupKind) {
+        if (now < e.stunUntil) { e.windupUntil = 0; e.windupKind = null; }
+        else if (now < e.windupUntil) continue;
+        else { this.resolveWindup(e, def, target); continue; }
+      }
+
       if (target && homeDist <= e.leash) {
         const ang = Math.atan2(target.y - e.y, target.x - e.x);
         if (def.isBoss) {
           this.updateBoss(e, def, target, ang, now, dt);
         } else if (now >= e.stunUntil) {
           const enraged = e.affix === "berserk" && e.hp <= e.maxHp * 0.5;
-          const dmgMult = enraged ? 1.3 : 1;
           const moveMult = enraged ? 1.4 : 1;
           const slowMult = this.slowMult(e, now);
           if (e.affix === "summoner") {
@@ -1342,19 +1355,20 @@ export class World extends DurableObject {
           e.aim = ang;
           if (def.ranged) {
             if (best <= e.range && now >= e.nextAttack && this.hasLos(e.x, e.y, target.x, target.y)) {
-              e.nextAttack = now + e.cd * 1000;
-              this.broadcast({ t: "fx", kind: "enemyCast", id: e.id, x: e.x, y: e.y, aim: ang, etype: e.type });
-              const kind = def.projectile ?? "arrow";
-              this.spawnProjectile("", kind, e.x + Math.cos(ang) * 16, e.y + Math.sin(ang) * 16, ang, kind === "arrow" ? 265 : 230, e.dmg * dmgMult, 0, true, 2.2, 6);
+              const ms = 420;
+              e.nextAttack = now + e.cd * 1000 + ms;
+              e.windupUntil = now + ms; e.windupKind = "ranged"; e.windupAng = ang;
+              this.broadcast({ t: "fx", kind: "enemyCast", id: e.id, x: e.x, y: e.y, aim: ang, etype: e.type, windup: ms });
             } else if (best > 165) {
               this.tryMoveEnemy(e, Math.cos(ang) * e.speed * moveMult * slowMult * dt, Math.sin(ang) * e.speed * moveMult * slowMult * dt);
             } else if (best < 85) {
               this.tryMoveEnemy(e, -Math.cos(ang) * e.speed * 0.7 * moveMult * slowMult * dt, -Math.sin(ang) * e.speed * 0.7 * moveMult * slowMult * dt);
             }
           } else if (best <= e.range + e.radius && now >= e.nextAttack) {
-            e.nextAttack = now + e.cd * 1000;
-            this.broadcast({ t: "fx", kind: "enemySwing", id: e.id, x: e.x, y: e.y, aim: ang });
-            this.hurtPlayer(target, e.dmg * dmgMult, undefined, { pvp: false });
+            const ms = 320;
+            e.nextAttack = now + e.cd * 1000 + ms;
+            e.windupUntil = now + ms; e.windupKind = "melee"; e.windupAng = ang;
+            this.broadcast({ t: "fx", kind: "enemyCast", id: e.id, x: e.x, y: e.y, aim: ang, etype: e.type, windup: ms });
           } else if (best > e.range + e.radius - 8) {
             const sp = e.speed * moveMult * slowMult * dt;
             this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
@@ -1433,6 +1447,7 @@ export class World extends DurableObject {
         maxHp: hp, hp, speed: def.speed, dmg: Math.max(1, Math.round(def.dmg * (hpMult < 1 ? 0.75 : 0.85))),
         range: def.range, cd: def.cd, aggro: def.aggro, leash: owner.leash, respawn: 1, gold: [0, 0],
         radius: def.radius, dead: false, respawnAt: 0, nextAttack: now + 700, kx: 0, ky: 0,
+        windupUntil: 0, windupKind: null, windupAng: 0,
         bossScaled: false, nextSpecialAt: 0, damagers: new Map(),
         affix: null, elite: false, summonedBy: owner.id, expiresAt: now + ttlMs,
         shield: 0, maxShield: 0, shieldAt: 0, stunUntil: 0, aim: 0, nextSummonAt: 0,
@@ -1479,6 +1494,33 @@ export class World extends DurableObject {
     this.cancelTelegraphs(e.id);
     e.engaged = false; e.phase = 1; e.castUntil = 0;
     e.nextSlamAt = 0; e.nextBreathAt = 0; e.nextOrbsAt = 0; e.nextAddsAt = 0; e.nextAttack = 0;
+    e.windupUntil = 0; e.windupKind = null; e.windupAng = 0;
+  }
+
+  private resolveWindup(e: Enemy, def: EnemyDef, target: P | null) {
+    const kind = e.windupKind;
+    e.windupKind = null; e.windupUntil = 0;
+    if (!kind) return;
+    const hasTarget = !!target && !target.dead;
+    const ang = hasTarget ? Math.atan2(target!.y - e.y, target!.x - e.x) : e.windupAng;
+    e.aim = ang;
+    if (kind === "ranged") {
+      if (!hasTarget) return;
+      if (!this.hasLos(e.x, e.y, target!.x, target!.y)) return;
+      const enraged = e.affix === "berserk" && e.hp <= e.maxHp * 0.5;
+      const proj = def.projectile ?? "arrow";
+      this.spawnProjectile("", proj, e.x + Math.cos(ang) * 16, e.y + Math.sin(ang) * 16, ang, proj === "arrow" ? 265 : 230, e.dmg * (enraged ? 1.3 : 1), 0, true, 2.2, 6);
+      return;
+    }
+    this.broadcast({ t: "fx", kind: "enemySwing", id: e.id, x: e.x, y: e.y, aim: ang });
+    if (!hasTarget) return;
+    const d = Math.hypot(target!.x - e.x, target!.y - e.y);
+    if (d > e.range + e.radius + 14) return; // 前摇期间走开即可落空
+    if (kind === "bossMelee") this.hurtPlayer(target, e.dmg, undefined, { pvp: false });
+    else {
+      const enraged = e.affix === "berserk" && e.hp <= e.maxHp * 0.5;
+      this.hurtPlayer(target, e.dmg * (enraged ? 1.3 : 1), undefined, { pvp: false });
+    }
   }
 
   // 区域首领：三阶段，预警砸地 / 扇形吐息 / 弹幕 / 召唤
@@ -1549,13 +1591,13 @@ export class World extends DurableObject {
             const a = (Math.PI * 2 * i) / Math.max(1, count - 1) + now * 0.0007;
             const ox = i === 0 ? 0 : Math.cos(a) * (count === 3 ? 92 : 86);
             const oy = i === 0 ? 0 : Math.sin(a) * (count === 3 ? 92 : 86);
-            this.startTelegraph(e, "meteor", target.x + ox, target.y + oy, count === 5 ? 76 : 68, 0, 0, Math.round(e.dmg * 0.85), now + i * 150, 900 + i * 150);
+            this.startTelegraph(e, "meteor", target.x + ox, target.y + oy, count === 5 ? 76 : 68, 0, 0, Math.round(e.dmg * 0.85), now + i * 150, 1000 + i * 150);
           }
         } else {
-          this.startTelegraph(e, "slam", target.x, target.y, e.phase === 3 ? 98 : 86, 0, 0, e.dmg, now, 900);
+          this.startTelegraph(e, "slam", target.x, target.y, e.phase === 3 ? 98 : 86, 0, 0, e.dmg, now, 1000);
         }
         e.nextSlamAt = now + (e.phase === 3 ? 4700 : 5400);
-        e.castUntil = now + (def.kit === "star" ? (e.phase === 3 ? 1650 : 1300) : 950);
+        e.castUntil = now + (def.kit === "star" ? (e.phase === 3 ? 1750 : 1400) : 1050);
         acted = true;
       } else e.nextSlamAt = now + 700;
     }
@@ -1563,26 +1605,27 @@ export class World extends DurableObject {
       if (d <= 230) {
         if (def.kit === "star") {
           // 星光柱：先锁定目标脚下，三阶段再追加一发侧向光柱
-          this.startTelegraph(e, "pillar", target.x, target.y, e.phase === 3 ? 62 : 54, 0, 0, Math.round(e.dmg * 0.95), now, 980);
+          this.startTelegraph(e, "pillar", target.x, target.y, e.phase === 3 ? 62 : 54, 0, 0, Math.round(e.dmg * 0.95), now, 1060);
           if (e.phase === 3) {
             const bx = target.x + Math.cos(ang + 1.2) * 74, by = target.y + Math.sin(ang + 1.2) * 74;
-            this.startTelegraph(e, "pillar", bx, by, 62, 0, 0, Math.round(e.dmg * 0.95), now + 160, 1140);
+            this.startTelegraph(e, "pillar", bx, by, 62, 0, 0, Math.round(e.dmg * 0.95), now + 160, 1220);
           }
           e.nextBreathAt = now + (e.phase === 3 ? 4600 : 5800);
-          e.castUntil = now + (e.phase === 3 ? 1200 : 1040);
+          e.castUntil = now + (e.phase === 3 ? 1280 : 1120);
         } else {
-          this.startTelegraph(e, "breath", e.x, e.y, 175, 1.15, ang, Math.round(e.dmg * 0.8), now, 1050);
+          this.startTelegraph(e, "breath", e.x, e.y, 175, 1.15, ang, Math.round(e.dmg * 0.8), now, 1150);
           e.nextBreathAt = now + (e.phase === 3 ? 5000 : 6200);
-          e.castUntil = now + 1100;
+          e.castUntil = now + 1200;
         }
         acted = true;
       } else e.nextBreathAt = now + 700;
     }
     if (acted) return;
     if (d <= e.range + e.radius && now >= e.nextAttack) {
-      e.nextAttack = now + e.cd * 1000;
-      this.broadcast({ t: "fx", kind: "enemySwing", id: e.id, x: e.x, y: e.y, aim: ang });
-      this.hurtPlayer(target, e.dmg, undefined, { pvp: false });
+      const ms = 420;
+      e.nextAttack = now + e.cd * 1000 + ms;
+      e.windupUntil = now + ms; e.windupKind = "bossMelee"; e.windupAng = ang;
+      this.broadcast({ t: "fx", kind: "enemyCast", id: e.id, x: e.x, y: e.y, aim: ang, etype: e.type, windup: ms });
     } else if (d > e.range + e.radius - 8) {
       const sp = e.speed * (e.phase === 3 ? 1.15 : 1) * this.slowMult(e, now) * dt;
       this.tryMoveEnemy(e, Math.cos(ang) * sp, Math.sin(ang) * sp);
@@ -1687,7 +1730,7 @@ export class World extends DurableObject {
     return final;
   }
 
-  private hurtEnemy(e: Enemy, rawDmg: number, attacker: P | undefined, crit: boolean, fxTarget: string) {
+  private hurtEnemy(e: Enemy, rawDmg: number, attacker: P | undefined, crit: boolean, fxTarget: string, aid?: number) {
     if (e.dead || this.pendingKills.has(e.id)) return;
     const now = Date.now();
     const def = ENEMY_DEFS[e.type];
@@ -1725,7 +1768,7 @@ export class World extends DurableObject {
     }
     this.broadcast({
       t: "fx", kind: "hit", target: e.id, x: e.x, y: e.y - e.radius - 8,
-      dmg: hpDmg, absorbed, crit, by: attacker?.name ?? null,
+      dmg: hpDmg, absorbed, crit, by: attacker?.name ?? null, ...(aid ? { aid } : {}),
     });
     if (e.hp <= 0) this.killEnemy(e, attacker, now);
   }
@@ -2100,7 +2143,6 @@ export class World extends DurableObject {
     const range = st.range, arc = st.arc, dmg = st.dmg;
     p.nextAttack = now + st.cd * 1000;
     this.combatEdge(p, now);
-    this.broadcast({ t: "fx", kind: "swing", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, aim: p.aim, weapon: w?.id ?? "fist", range });
     // 巨剑击碎巨岩
     if (st.breaksCrack && !this.flags.boulder) {
       const cx = (CRACK_TILE.tx + 0.5) * TILE, cy = (CRACK_TILE.ty + 0.5) * TILE;
@@ -2108,25 +2150,30 @@ export class World extends DurableObject {
       if (d <= range + 44 && Math.abs(this.normAngle(Math.atan2(cy - p.y, cx - p.x) - p.aim)) <= 0.95) this.breakBoulder(p);
     }
     if (w?.projectile) {
+      this.broadcast({ t: "fx", kind: "swing", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, aim: p.aim, weapon: w?.id ?? "fist", range });
       const arrow = w.projectile === "arrow";
       this.spawnProjectile(p.name, arrow ? "arrow" : "bolt", p.x + Math.cos(p.aim) * 18, p.y + Math.sin(p.aim) * 18, p.aim, arrow ? 520 : 430, dmg, st.crit, false, arrow ? 1.5 : 1.1, 5, st.slow, st.slowMs);
       return;
     }
     // 近战敌人
+    const hits: string[] = [];
+    const bossTarget = (e: Enemy) => !!ENEMY_DEFS[e.type]?.isBoss;
     for (const e of this.enemies) {
-      if (e.dead) continue;
+      if (e.dead || this.pendingKills.has(e.id)) continue;
       const ep = view(`e:${e.id}`, e.x, e.y);
       const dx = ep.x - p.x, dy = ep.y - p.y;
       const d = Math.hypot(dx, dy);
-      if (d > range + e.radius) continue;
-      if (d > 20 && Math.abs(this.normAngle(Math.atan2(dy, dx) - p.aim)) > arc / 2) continue;
+      if (!meleeHitTest(p.x, p.y, p.aim, range, arc, ep.x, ep.y, e.radius, true)) continue;
+      hits.push(e.id);
       const crit = Math.random() < st.crit;
-      this.hurtEnemy(e, dmg * (crit ? 1.75 : 1), p, crit, "enemy");
-      if (!e.dead && st.knockback > 0 && d > 1) {
-        e.kx += (dx / d) * st.knockback * 2.2;
-        e.ky += (dy / d) * st.knockback * 2.2;
+      this.hurtEnemy(e, dmg * (crit ? 1.75 : 1), p, crit, "enemy", aid);
+      const impulse = knockbackImpulse(st.knockback, e.radius, bossTarget(e));
+      if (!e.dead && impulse > 0 && d > 1) {
+        e.kx += (dx / d) * impulse;
+        e.ky += (dy / d) * impulse;
       }
     }
+    this.broadcast({ t: "fx", kind: "swing", ...(aid ? { aid, at: now, hits } : {}), user: p.name, x: p.x, y: p.y, aim: p.aim, weapon: w?.id ?? "fist", range });
     // 近战 PvP
     for (const other of this.players.values()) {
       if (other === p || !this.canPvp(p, other)) continue;
@@ -2183,6 +2230,7 @@ export class World extends DurableObject {
       if (!moved) { p.mp = Math.min(p.stats.maxMp, p.mp + sp.cost); p.nextSpell = 0; this.toast(p.name, "前方无法闪现"); }
     } else if (sp.type === "chain") {
       const hit = new Set<Enemy>();
+      const hits: string[] = [];
       const points = [{ x: p.x, y: p.y }];
       let cx = p.x, cy = p.y, hitDmg = power;
       const bounces = Math.max(1, Math.min(6, Math.floor(sp.bounces ?? 3)));
@@ -2197,10 +2245,11 @@ export class World extends DurableObject {
         }
         if (!bestE) break;
         hit.add(bestE);
+        hits.push(bestE.id);
         const bp = view(bestE);
         points.push({ x: bp.x, y: bp.y });
         const crit = Math.random() < p.stats.crit;
-        this.hurtEnemy(bestE, hitDmg * (crit ? 1.75 : 1), p, crit, "enemy");
+        this.hurtEnemy(bestE, hitDmg * (crit ? 1.75 : 1), p, crit, "enemy", aid);
         cx = bestE.x; cy = bestE.y; hitDmg *= 0.75;
       }
       if (points.length === 1) {
@@ -2208,31 +2257,35 @@ export class World extends DurableObject {
         this.toast(p.name, "范围内没有可弹射的敌人");
         return;
       }
-      this.broadcast({ t: "fx", kind: "chain", ...(aid ? { aid, at: now } : {}), user: p.name, points });
+      this.broadcast({ t: "fx", kind: "chain", ...(aid ? { aid, at: now, hits } : {}), user: p.name, points });
     } else if (sp.type === "nova") {
       const radius = sp.radius ?? 130;
+      const hits: string[] = [];
       for (const e of [...this.enemies]) {
         if (e.dead) continue;
         const ep = view(e);
         if (Math.hypot(ep.x - p.x, ep.y - p.y) > radius + e.radius * 0.5) continue;
+        hits.push(e.id);
         const crit = Math.random() < p.stats.crit;
-        this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy");
+        this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy", aid);
         if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);
       }
-      this.broadcast({ t: "fx", kind: "novaSpell", ...(aid ? { aid, at: now } : {}), user: p.name, x: p.x, y: p.y, radius });
+      this.broadcast({ t: "fx", kind: "novaSpell", ...(aid ? { aid, at: now, hits } : {}), user: p.name, x: p.x, y: p.y, radius });
     } else if (sp.type === "meteor") {
       const dist = Math.min(sp.range ?? 360, 380);
       const tx = p.x + Math.cos(p.aim) * dist, ty = p.y + Math.sin(p.aim) * dist;
       const radius = sp.radius ?? 110;
+      const hits: string[] = [];
       for (const e of [...this.enemies]) {
         if (e.dead) continue;
         const ep = view(e);
         if (Math.hypot(ep.x - tx, ep.y - ty) > radius + e.radius * 0.5) continue;
+        hits.push(e.id);
         const crit = Math.random() < p.stats.crit;
-        this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy");
+        this.hurtEnemy(e, power * (crit ? 1.75 : 1), p, crit, "enemy", aid);
         if (!e.dead) this.applySlow(e, sp.slow ?? 0, sp.slowMs ?? 0, now);
       }
-      this.broadcast({ t: "fx", kind: "meteor", ...(aid ? { aid, at: now } : {}), user: p.name, x: tx, y: ty, radius });
+      this.broadcast({ t: "fx", kind: "meteor", ...(aid ? { aid, at: now, hits } : {}), user: p.name, x: tx, y: ty, radius });
     }
     if (p.nextSpell > now) this.combatEdge(p, now);
   }
