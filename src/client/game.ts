@@ -2,19 +2,21 @@ import Phaser from "phaser";
 import {
   MAP, MAP_W, MAP_H, TILE, T, CHEST_POS, VINE_TILES, CRACK_TILE, ARENA,
   SHRINE_POS_LIST, SEALS, SEAL_POS, TOTEM_POS, MIRE_GATE, CAVE_GATE,
-  WorldFlags, defaultFlags,
+  WorldFlags, defaultFlags, canStand,
 } from "../shared/map";
 import { ITEMS } from "../shared/items";
 import { createTileTextures, createSpriteTextures, paletteIndex } from "./textures";
 import { InputCadence, neutral, type MoveKeys } from "../shared/cadence";
 import { sfx } from "./audio";
 import { touchLayout } from "./touch";
+import { WalkPreview } from "./walk-preview";
 
 export interface GameBridge {
   scene: GameScene | null;
   send: (msg: any) => void;
   localName: string | null;
   enabled: boolean;
+  walkSpeed: number;
   opened: string[];
   flags: WorldFlags;
   snapshot: any | null;
@@ -27,6 +29,7 @@ export const bridge: GameBridge = {
   send: () => {},
   localName: null,
   enabled: false,
+  walkSpeed: 0,
   opened: [],
   flags: defaultFlags(),
   snapshot: null,
@@ -142,6 +145,8 @@ export class GameScene extends Phaser.Scene {
   private aim = 0;
   private stickX = 0;
   private stickY = 0;
+  private walkPreview = new WalkPreview();
+  private stand = (x: number, y: number) => canStand(x, y, 9, bridge.flags);
   private facingByTouch = touchLayout.matches;
   useMouseAim() { this.facingByTouch = false; }
 
@@ -168,7 +173,7 @@ export class GameScene extends Phaser.Scene {
       this.actionQueue.add(({ attack: "KeyJ", cast: "KeyQ", dash: "Space", interact: "KeyE" })[kind]);
   }
   private cadence = new InputCadence();
-  resetInputSession() { this.cadence.reset(); }
+  resetInputSession() { this.cadence.reset(); this.walkPreview.suspend(performance.now(), 100); }
   private sendInput(keys: MoveKeys, aim: number) {
     if (this.cadence.take(keys, aim, performance.now())) bridge.send({ t: "input", keys, aim });
   }
@@ -196,6 +201,7 @@ export class GameScene extends Phaser.Scene {
   };
 
   private clearKeys = () => {
+    this.walkPreview.suspend(performance.now());
     this.held.clear();
     this.actionQueue.clear();
     this.stickX = this.stickY = 0;
@@ -472,6 +478,14 @@ export class GameScene extends Phaser.Scene {
         if (isLocal) this.upgradeLocal(v);
       }
       const wasDead = !!v.data.dead;
+      if (isLocal) {
+        const t = performance.now();
+        this.walkPreview.snapshot(t);
+        if (touchLayout.matches && this.facingByTouch && (wasDead !== !!ps.dead || Math.hypot(ps.x - v.tx, ps.y - v.ty) > 44)) {
+          this.walkPreview.suspend(t, 220);
+          v.sprite.setPosition(ps.x, ps.y);
+        }
+      }
       if (ps.hp < v.prevHp && !ps.dead) v.hurtUntil = this.time.now + 160;
       v.prevHp = ps.hp;
       v.data = ps;
@@ -548,6 +562,7 @@ export class GameScene extends Phaser.Scene {
   }
 
   respawn(x: number, y: number) {
+    this.walkPreview.suspend(performance.now(), 220);
     const v = this.local;
     if (!v) return;
     v.sprite.setPosition(x, y);
@@ -618,6 +633,7 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "hit": {
+          if (m.target === localName) this.walkPreview.suspend(performance.now(), 160);
           const isLocal = m.target === localName;
           const hitPlayer = this.players.get(m.target);
           if (hitPlayer) hitPlayer.hurtUntil = this.time.now + 160;
@@ -643,6 +659,7 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "death": {
+          if (m.who === localName) this.walkPreview.suspend(performance.now(), 220);
           if (m.enemy) {
             if (m.boss) {
               this.burst(m.x, m.y, 0xff6a3d, 40, 260);
@@ -733,6 +750,10 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "blink": {
+          if (m.user === localName && this.local && this.facingByTouch && touchLayout.matches) {
+            this.walkPreview.suspend(performance.now(), 220);
+            this.local.sprite.setPosition(m.x2, m.y2); this.local.tx = m.x2; this.local.ty = m.y2;
+          }
           const g = this.add.graphics().setDepth(4400);
           g.lineStyle(4, 0xc49bff, 0.8);
           g.lineBetween(m.x, m.y - 8, m.x2, m.y2 - 8);
@@ -745,6 +766,7 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "dash": {
+          if (m.user === localName) this.walkPreview.suspend(performance.now(), 250);
           this.burst(m.x, m.y - 6, 0x9fe8ff, 8, 70);
           sfx.play("dash");
           break;
@@ -876,7 +898,7 @@ export class GameScene extends Phaser.Scene {
         if (!local.data.dead) {
           if (this.actionQueue.has("KeyJ")) bridge.send({ t: "attack", aim });
           if (this.actionQueue.has("KeyQ")) bridge.send({ t: "cast", aim });
-          if (this.actionQueue.has("Space")) bridge.send({ t: "dash", aim });
+          if (this.actionQueue.has("Space")) { this.walkPreview.suspend(performance.now(), 220); bridge.send({ t: "dash", aim }); }
           if (this.actionQueue.has("KeyE")) bridge.send({ t: "interact" });
         }
       } else if (!this.sentDisabled) {
@@ -895,8 +917,13 @@ export class GameScene extends Phaser.Scene {
         v.sprite.setPosition(v.tx, v.ty);
       }
       const f = 1 - Math.exp(-dt * (isLocal ? 20 : 12));
-      v.sprite.x += (v.tx - v.sprite.x) * f;
-      v.sprite.y += (v.ty - v.sprite.y) * f;
+      const preview = isLocal && bridge.enabled && !v.data.dead && this.facingByTouch &&
+        touchLayout.matches && !this.held.size && this.walkPreview.step(v.sprite,
+          v.tx, v.ty, this.stickX, this.stickY, bridge.walkSpeed, dt, performance.now(), this.stand);
+      if (!preview) {
+        v.sprite.x += (v.tx - v.sprite.x) * f;
+        v.sprite.y += (v.ty - v.sprite.y) * f;
+      }
       const mdx = v.sprite.x - v.px;
       const mdy = v.sprite.y - v.py;
       v.px = v.sprite.x;
