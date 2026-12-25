@@ -11,6 +11,7 @@ import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./textures";
 import { sfx } from "./audio";
 import { createFieldParty } from "./field-party";
+import { combatClock } from "./combat-timeline";
 import { motionDiag } from "./motion-diagnostics";
 import { bindThumbs, touchLayout } from "./touch";
 
@@ -338,7 +339,8 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const sock = new WebSocket(`${proto}//${location.host}/ws`);
   socket = sock;
-  let heartbeat = 0, waitingForPong = false;
+  const dialingAt = performance.now();
+  let heartbeat = 0, waitingForPong = false, pingAt = 0;
   sock.onopen = () => {
     if (socket !== sock) return;
     connected = true;
@@ -348,7 +350,7 @@ function connect() {
   sock.onclose = (event) => {
     window.clearInterval(heartbeat);
     if (socket !== sock) return;
-    connected = false;
+    connected = false; bridge.combatTiming = false;
     refreshEnabled();
     if (!username) return;
     if (event.code === 4001) {
@@ -370,12 +372,21 @@ function connect() {
     if (socket !== sock) return;
     let msg: any;
     try { msg = JSON.parse(ev.data); } catch { return; }
-    if (msg.t === "pong") { waitingForPong = false; return; }
+    if (msg.t === "pong") {
+      if (waitingForPong) combatClock.roundTrip(performance.now() - pingAt);
+      waitingForPong = false; return;
+    }
+    if (msg.t === "welcome") {
+      combatClock.reset(); combatClock.roundTrip(performance.now()-dialingAt,true);
+      bridge.combatTiming = msg.combatTiming === 1;
+    }
+    if ((msg.t === "welcome" || msg.t === "s") && Number.isFinite(msg.now))
+      combatClock.observe(msg.now,performance.now());
     if (msg.t === "welcome" && msg.heartbeat && !heartbeat) {
       heartbeat = window.setInterval(() => {
         if (document.hidden || sock.readyState !== WebSocket.OPEN) { waitingForPong = false; return; }
         if (waitingForPong) { sock.close(4000, "heartbeat timeout"); return; }
-        waitingForPong = true;
+        waitingForPong = true; pingAt = performance.now();
         sock.send('{"t":"ping"}'); // exact auto-response pair; does not wake a parked world
       }, 45_000);
     }
@@ -487,6 +498,8 @@ function applySync(msg: any) {
   gold = Number(msg.gold) || 0;
   stats = msg.stats || deriveStats(inventory, equipped);
   bridge.walkSpeed = stats.speed;
+  bridge.weaponCd = stats.cd ?? 0.5;
+  bridge.spellId = inventory.find((i) => i.uid === equipped.spell)?.itemId ?? null;
   if (typeof msg.hp === "number") hp = msg.hp;
   if (typeof msg.mp === "number") mp = msg.mp;
   opened = Array.isArray(msg.opened) ? msg.opened : [];
