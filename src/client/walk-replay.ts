@@ -1,5 +1,6 @@
 // Enhanced visual path only. Authority is still the server snapshot. Each edge
 // labels a change of held directions, not a frame. No position leaves the client.
+import { MOVE_LEASE_MS } from "../shared/cadence";
 import { walkTo } from "./walk-preview";
 type XY = { x: number; y: number };
 type Stand = (x: number, y: number) => boolean;
@@ -37,6 +38,9 @@ export class WalkReplay {
     }
     return e.q;
   }
+  confirmsMotion(q:unknown) {
+    return typeof q==="number" && !!this.edges.find(edge=>edge.q===q)?.mask;
+  }
   sample(q: number | undefined, serverStart: number | undefined, serverNow: number, received: number) {
     this.anchor = undefined;
     if (!Number.isSafeInteger(q) || !Number.isFinite(serverStart) || received < this.blocked) return;
@@ -59,15 +63,18 @@ export class WalkReplay {
     // Rebuild where local input would be now: authority + every unacknowledged
     // direction edge replayed up to *now*. No duration or radius freeze.
     const target: XY = { x: tx, y: ty };
-    let start = a.sourceAt, bits = ack.mask;
+    // A parked world may not send samples until our first non-neutral input.
+    const wake = !ack.mask && this.edges[i+1]?.mask ? this.edges[i+1].at : a.received;
+    const end = Math.min(now, Math.max(a.received,wake) + MOVE_LEASE_MS);
+    let start = Math.max(a.sourceAt,a.received - MOVE_LEASE_MS), bits = ack.mask;
     for (let j = i + 1; j < this.edges.length; j++) {
       const e = this.edges[j];
-      if (e.at > now) break;
+      if (e.at > end) break;
       travel(target, bits, speed * Math.max(0, e.at - start) / 1000, stand);
       start = Math.max(start, e.at);
       bits = e.mask;
     }
-    travel(target, bits, speed * Math.max(0, now - start) / 1000, stand);
+    travel(target, bits, speed * Math.max(0, end - start) / 1000, stand);
 
     const previous = this.lastFrame;
     const frameDt = Number.isFinite(previous) ? Math.max(0, Math.min((now - previous) / 1000, 0.12)) : Math.min(Math.max(dt, 0.001), 0.05);

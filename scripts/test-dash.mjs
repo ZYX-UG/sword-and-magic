@@ -38,10 +38,11 @@ assert.equal(DASH_COOLDOWN_MS, 1120);
 {
   const d = new DashPreview(), q = { x: 0, y: 0 };
   d.begin(q, 1, 0, 0); d.step(q, 8, 150, 170, free); near(q.x, R);
+  for(let n=180;n<1540;n+=20)d.step(q,8,150,n,free);
   d.step(q, 8, 150, 1540, free);
   near(q.x, R + 150 * 1.37, 0.05);
   d.step(q, 8, 150, 5000, free);
-  near(q.x, R + 150 * 4.83, 0.1);
+  near(q.x, R + 150 * (1.37+.12), 0.1); // unsampled render gap is bounded
   assert(!d.readyToHandoff(5000), "dead link must not hand off to stale replay");
 }
 

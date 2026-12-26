@@ -2,7 +2,8 @@ import { sequenced, type EconomyOp } from "../shared/economy-command";
 import { lane, MessageBudget } from "./socket-policy";
 import { SnapshotStream } from "./snapshot-stream";
 import { PositionHistory, clampLag } from "../shared/lag-comp";
-import { knockbackImpulse, meleeHitTest } from "../shared/combat-assist";
+import { parseTargetRewinds } from "../shared/target-rewind";
+import { assistMeleeAim, knockbackImpulse, meleeHitTest } from "../shared/combat-assist";
 import { DurableObject } from "cloudflare:workers";
 import { neutral, mask, TICK_MS, MOVE_LEASE_MS, STILL_MS, SAVE_MS, WATCHDOG_MS } from "../shared/cadence";
 import {
@@ -1674,7 +1675,7 @@ export class World extends DurableObject {
           if (Math.hypot(e.x - pr.x, e.y - pr.y) <= e.radius + pr.radius + 2) {
             const crit = Math.random() < pr.critChance;
             const owner = this.players.get(pr.owner);
-            this.hurtEnemy(e, pr.dmg * (crit ? 1.75 : 1), owner, crit, "enemy");
+            this.hurtEnemy(e, pr.dmg * (crit ? 1.75 : 1), owner, crit, "enemy", undefined, pr.kind === "fireball" ? "fireball" : undefined);
             if (!e.dead && pr.slow > 0 && pr.slowMs > 0) this.applySlow(e, pr.slow, pr.slowMs, now);
             hit = true;
             break;
@@ -1688,7 +1689,7 @@ export class World extends DurableObject {
               if (!this.canPvp(owner, other)) continue;
               if (Math.hypot(other.x - pr.x, other.y - pr.y) <= 10 + pr.radius) {
                 const crit = Math.random() < pr.critChance;
-                this.hurtPlayer(other, pr.dmg * (crit ? 1.75 : 1), owner, { pvp: true, crit });
+                this.hurtPlayer(other, pr.dmg * (crit ? 1.75 : 1), owner, { pvp: true, crit, projectileKind: pr.kind === "fireball" ? "fireball" : undefined });
                 hit = true;
                 break;
               }
@@ -1709,7 +1710,7 @@ export class World extends DurableObject {
     return inArena(a.x, a.y) && inArena(b.x, b.y);
   }
 
-  private hurtPlayer(target: P, rawDmg: number, attacker: P | undefined, opts: { pvp: boolean; crit?: boolean }) {
+  private hurtPlayer(target: P, rawDmg: number, attacker: P | undefined, opts: { pvp: boolean; crit?: boolean; projectileKind?: "fireball" }) {
     const now = Date.now();
     if (target.dead || now < target.invulnUntil) return 0;
     if (!opts.pvp && Math.random() < target.stats.dodge) {
@@ -1721,6 +1722,7 @@ export class World extends DurableObject {
     this.broadcast({
       t: "fx", kind: "hit", target: target.name, x: target.x, y: target.y - 14,
       dmg: final, crit: !!opts.crit, pvp: opts.pvp, by: attacker?.name ?? null,
+      ...(opts.projectileKind ? { projectileKind: opts.projectileKind } : {}),
     });
     if (target.hp > 0) this.combatEdge(target, now);
     if (target.hp <= 0) this.killPlayer(target, attacker?.name, opts.pvp);
@@ -1730,7 +1732,7 @@ export class World extends DurableObject {
     return final;
   }
 
-  private hurtEnemy(e: Enemy, rawDmg: number, attacker: P | undefined, crit: boolean, fxTarget: string, aid?: number) {
+  private hurtEnemy(e: Enemy, rawDmg: number, attacker: P | undefined, crit: boolean, fxTarget: string, aid?: number, projectileKind?: "fireball") {
     if (e.dead || this.pendingKills.has(e.id)) return;
     const now = Date.now();
     const def = ENEMY_DEFS[e.type];
@@ -1769,6 +1771,7 @@ export class World extends DurableObject {
     this.broadcast({
       t: "fx", kind: "hit", target: e.id, x: e.x, y: e.y - e.radius - 8,
       dmg: hpDmg, absorbed, crit, by: attacker?.name ?? null, ...(aid ? { aid } : {}),
+      ...(projectileKind ? { projectileKind } : {}),
     });
     if (e.hp <= 0) this.killEnemy(e, attacker, now);
   }
@@ -2110,7 +2113,7 @@ export class World extends DurableObject {
       }
       case "attack":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
-        this.tryAttack(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag, msg.lagP); break;
+        this.tryAttack(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag, msg.lagP, msg.lagTargets, msg.pveAssist === 1); break;
       case "cast":
         if (typeof msg.aim === "number" && Number.isFinite(msg.aim)) p.aim = msg.aim;
         this.tryCast(p, now, Number.isSafeInteger(msg.aid) && msg.aid > 0 && msg.aid <= 0x7fffffff ? msg.aid : undefined, msg.lag); break;
@@ -2132,12 +2135,12 @@ export class World extends DurableObject {
     }
   }
 
-  private tryAttack(p: P, now: number, aid?: number, lagRaw?: unknown, lagPlayerRaw?: unknown) {
+  private tryAttack(p: P, now: number, aid?: number, lagRaw?: unknown, lagPlayerRaw?: unknown, rawTargets?:unknown, pveAssist=false) {
     if (p.dead || now < p.nextAttack) return;
     const lag = clampLag(lagRaw), when = now - lag;
-    const lagP = clampLag(lagPlayerRaw ?? lagRaw), whenP = now - lagP;
+    const lagP = clampLag(lagPlayerRaw ?? lagRaw);
     const view = (id: string, x: number, y: number) => lag > 0 ? this.history.at(id, when) ?? { x, y } : { x, y };
-    const viewPlayer = (id: string, x: number, y: number) => lagP > 0 ? this.history.at(id, whenP) ?? { x, y } : { x, y };
+
     const w = this.equippedDef(p, "weapon");
     const st = p.stats;
     const range = st.range, arc = st.arc, dmg = st.dmg;
@@ -2157,13 +2160,18 @@ export class World extends DurableObject {
     }
     // 近战敌人
     const hits: string[] = [];
+    // Never accept a second client-chosen PvP direction. Only existing living
+    // authoritative monsters may affect the independently derived PvE aim.
+    const mobAim = pveAssist ? assistMeleeAim(p.x,p.y,p.aim,
+      this.enemies.filter(e=>!e.dead && !this.pendingKills.has(e.id)).map(e=>({...view(`e:${e.id}`,e.x,e.y),radius:e.radius})), range,arc) : p.aim;
+    const rewinds = parseTargetRewinds(rawTargets);
     const bossTarget = (e: Enemy) => !!ENEMY_DEFS[e.type]?.isBoss;
     for (const e of this.enemies) {
       if (e.dead || this.pendingKills.has(e.id)) continue;
       const ep = view(`e:${e.id}`, e.x, e.y);
       const dx = ep.x - p.x, dy = ep.y - p.y;
       const d = Math.hypot(dx, dy);
-      if (!meleeHitTest(p.x, p.y, p.aim, range, arc, ep.x, ep.y, e.radius, true)) continue;
+      if (!meleeHitTest(p.x, p.y, mobAim, range, arc, ep.x, ep.y, e.radius, true)) continue;
       hits.push(e.id);
       const crit = Math.random() < st.crit;
       this.hurtEnemy(e, dmg * (crit ? 1.75 : 1), p, crit, "enemy", aid);
@@ -2177,7 +2185,8 @@ export class World extends DurableObject {
     // 近战 PvP
     for (const other of this.players.values()) {
       if (other === p || !this.canPvp(p, other)) continue;
-      const op = viewPlayer(`p:${other.name}`, other.x, other.y);
+      const ms = rewinds?.get(other.name) ?? lagP;
+      const op = ms>0 ? this.history.at(`p:${other.name}`,now-ms) ?? other : other;
       const dx = op.x - p.x, dy = op.y - p.y;
       const d = Math.hypot(dx, dy);
       if (d > range + 10) continue;

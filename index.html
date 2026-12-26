@@ -103,12 +103,15 @@ html.entry-stalled .entry-failed { display: inline; }
           <output id="motionDiag" hidden></output>
         </div>
         <div id="fieldTools" class="touch-only">
-          <button id="chatToggle" class="btn" aria-controls="chatBox" aria-expanded="false">聊天</button>
+          <button type="button" id="packQuick" class="btn" aria-label="打开背包" aria-haspopup="dialog">背包</button>
+          <button type="button" id="journeyQuick" class="btn" aria-label="探索地图与目标" aria-haspopup="dialog">探索</button>
+          <button id="chatToggle" class="btn" aria-controls="chatBox" aria-expanded="false">聊天<span id="chatUnread" hidden></span></button>
           <button id="menuToggle" class="btn" aria-controls="fieldSheet" aria-expanded="false">菜单</button>
         </div>
+        <aside id="chatPeek" class="touch-only" hidden aria-label="最近消息"><button id="peekOpen" type="button" aria-label="查看聊天记录" aria-controls="chatBox"><span id="peekRows"></span></button><button id="peekFold" type="button" aria-label="收起消息预览" title="收起消息预览">⌄</button></aside>
         <div id="fieldGuide" hidden>
           <button id="guideFold" class="btn" type="button" aria-expanded="true" aria-controls="guideLine">新手指引</button>
-          <span id="guideLine"></span>
+          <button id="guideLine" type="button" class="btn" title="查看当前目标详情"></button>
         </div>
         <div id="fieldSheet">
           <header class="sheet-head touch-only"><strong>冒险手册</strong><button id="menuClose" class="btn">返回</button></header>
@@ -118,13 +121,14 @@ html.entry-stalled .entry-failed { display: inline; }
             <button data-open="help" class="btn small">帮助</button>
             <button id="logoutBtn" class="btn small">退出</button>
           </div>
-          <div id="minimap"><canvas id="minimapCanvas" width="144" height="168"></canvas><div class="mini-title">边境地图</div><div id="partyMapTools" hidden>
+          <div id="minimap"><canvas id="minimapCanvas" width="144" height="216"></canvas><div class="mini-title">边境地图</div><div id="partyMapTools" hidden>
             <div class="mark-buttons"><button id="markGather" class="btn" type="button" aria-pressed="false">◇ 集合</button><button id="markDanger" class="btn" type="button" aria-pressed="false">△ 危险</button></div>
             <div id="markPick" hidden><span>点地图选择位置</span><button id="markSelf" class="btn" type="button">标在脚下</button><button id="markCancel" class="btn" type="button">取消</button></div>
           </div></div>
           <div id="questHint">目标：探索森林找到火球术，烧开遗迹藤蔓，击败深处的守卫。</div>
           <div id="partyHud"></div>
           <div id="dock">
+            <button id="journeyDesk" class="btn" aria-haspopup="dialog">探索</button>
             <button data-open="inventory" class="btn">背包</button>
             <button data-open="social" class="btn">社交</button>
             <button data-open="trade" class="btn">交易</button>
@@ -144,7 +148,7 @@ html.entry-stalled .entry-failed { display: inline; }
           </div>
         </section>
         <div id="chatBox">
-          <header class="sheet-head touch-only"><strong>聊天频道</strong><button id="chatClose" class="btn">返回</button></header>
+          <header class="sheet-head touch-only"><strong>聊天频道</strong><button type="button" class="btn" id="peekSetting" aria-pressed="true">战场预览：开</button><button id="chatClose" class="btn">返回</button></header>
           <div id="chatChannels" aria-label="发送频道"><span>发送至</span><button class="btn" id="channelWorld" type="button" aria-pressed="true">世界</button><button class="btn" id="channelParty" type="button" aria-pressed="false" disabled>队伍</button></div>
           <div id="chatLog"></div>
           <input id="chatInput" maxlength="120" enterkeyhint="send" placeholder="回车聊天，/w 玩家名 内容 可私聊" autocomplete="off" />

@@ -11,8 +11,10 @@ export function walkTo(p: XY, x: number, y: number, stand: Stand) {
   const dx = x - p.x, dy = y - p.y;
   const n = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 4));
   for (let i = 0; i < n; i++) {
+    const ox=p.x, oy=p.y;
     if (dx && stand(p.x + dx / n, p.y)) p.x += dx / n;
     if (dy && stand(p.x, p.y + dy / n)) p.y += dy / n;
+    if (p.x===ox && p.y===oy) break;
   }
 }
 

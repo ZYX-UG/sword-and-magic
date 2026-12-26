@@ -23,7 +23,7 @@ const stepAt = (r, p, n, tx, ty, freeFn = free, extraDt = 0) =>
   assert(!r.step(p, 0, 0, speed, ms / 1000, 100, free));
 }
 
-// Neutral ack, then held input with no further ack: replay drives indefinitely.
+// A short outage never freezes; a long loss cannot replay beyond the server lease.
 {
   const r = new WalkReplay(), p = { x: 0, y: 0 };
   r.sent(0, 0); // q1
@@ -37,27 +37,20 @@ const stepAt = (r, p, n, tx, ty, freeFn = free, extraDt = 0) =>
   near(p.x, (last120 - 20) * speed / 1000);
   assert(p.x > 280, `2s held movement: ${p.x}`);
   for (let i = 120; i < 600; i++) stepAt(r, p, 40 + i * ms, 0, 0);
-  const last600 = 40 + 599 * ms;
-  near(p.x, (last600 - 20) * speed / 1000);
-  assert(p.x > 1500, "no freeze after old silence/radius limits");
-
-  // Immediate held reversal (east → west) without waiting for an ack.
-  const T = 40 + 600 * ms;
-  r.sent(4, T);
-  let prev = p.x;
-  for (let i = 0; i < 12; i++) {
-    stepAt(r, p, T + (i + 1) * ms, 0, 0);
-    // Frame 0 holds position at the turnaround; west travel starts next frame.
-    if (i > 0) assert(p.x < prev, `reversal frame ${i} must move west`);
-    prev = p.x;
-  }
-  near(p.x, (T - 20) * speed / 1000 - 12 * ms * speed / 1000);
-  // Stop: settles at predicted stop position.
-  const Tstop = T + 200;
-  r.sent(0, Tstop);
-  for (let i = 0; i < 60; i++) stepAt(r, p, Tstop + i * ms, 0, 0);
-  const stopAt = (T - 20 - (Tstop - T)) * speed / 1000;
-  near(p.x, stopAt, 0.05);
+  const before=p.x;
+  near(before,(40+2500-20)*speed/1000);
+  for(let n=600;n<620;n++)stepAt(r,p,40+n*ms,0,0);
+  near(p.x,before,.01);
+  // Fresh ack: immediately reverse on the next frame; do not replay outage time twice.
+  const T=40+620*ms;
+  r.sample(2,1000,1000+T-20,T);
+  r.sent(4,T);
+  stepAt(r,p,T,before,0);
+  for(let i=1;i<=12;i++)stepAt(r,p,T+i*ms,before,0);
+  near(p.x,before-12*ms*speed/1000);
+  r.sent(0,T+200);
+  for(let i=0;i<60;i++)stepAt(r,p,T+200+i*ms,before,0);
+  near(p.x,before-200*speed/1000,.05);
 }
 
 // Busy renderer: 70ms frames still track real elapsed time and speed.
@@ -150,4 +143,4 @@ const stepAt = (r, p, n, tx, ty, freeFn = free, extraDt = 0) =>
   r.sample(r.sent(8, 510), 12000, 12410, 520);
   assert(r.step(p, 0, 0, speed, ms / 1000, 530, free));
 }
-console.log("PASS replay: unbounded hold, reversal, stop, busy frames, moving ack, rollback, walls, reset");
+console.log("PASS replay: 2.5s outage budget, reversal, stop, busy frames, moving ack, rollback, walls, reset");

@@ -5,7 +5,7 @@ v0.7.0 在原有世界南侧新增终章区域「星陨天宫」，同时替换�
 ## 进入条件与流程
 
 1. 在龙眠洞窟南半部击败首领「地脉守卫·泰坦」（`caveboss`）。
-2. 回到龙眠洞窟北侧，星门解封；按 E 穿过星门并沿星桥进入星陨天宫。
+2. 从泰坦所在的洞窟下半区继续向南，在南墙中央直接穿过已解封的星门，进入星轨回廊，再沿星桥抵达观星台。开门是世界共享状态，过门不用按交互键。
 3. 在观星台按 E 点亮三枚星盘机关（`STAR_SEALS`：`starA/starB/starC`，位置见 `src/shared/map.ts` 的 `STAR_SEAL_POS`）。服务端在 `WorldRoom` 的交互处理中记录 `next.starA/starB/starC`，每点亮一枚广播 `{t:"flags",flags}` 与进度提示（`1/3`、`2/3`、`3/3`）。
 4. 三枚全部点亮时 `next.starCore = next.starA && next.starB && next.starC`，推送 `fx gate starCore` 并提示「三枚星盘同时共鸣，天宫核心的结界消散了！」，核心入口打开。
 5. 进入天宫核心挑战首领「星陨守望·阿斯特拉」（`ENEMY_DEFS.starlord`：2200 生命、`kit:"star"`、`summonType:"comet"`）。血量阈值 `>66% / >33%` 分三阶段，阶段变化会重置技能节奏。
