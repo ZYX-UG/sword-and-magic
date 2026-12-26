@@ -4,13 +4,14 @@ import "./style.css";
 import Phaser from "phaser";
 import {
   ITEMS, SLOT_NAMES, EQUIP_SLOTS, deriveStats, itemName,
-  QUALITY_NAMES, MAX_PLUS, affixText, enhanceCost,
+  QUALITY_NAMES, affixText,
 } from "../shared/items";
-import type { DerivedStats, EquipSlot, ItemInstance } from "../shared/items";
+import type { DerivedStats, ItemInstance } from "../shared/items";
 import { MAP, MAP_W, MAP_H, TILE, T, inBossArea, SHRINE_POS_LIST, CHEST_POS, SEALS, SEAL_POS, STAR_SEAL_POS, defaultFlags, TOTEM_POS } from "../shared/map";
 import type { WorldFlags } from "../shared/map";
 import { GameScene, bridge, ENEMY_NAMES } from "./game";
-import { itemIcon } from "./textures";
+import { itemIcon } from "./relic-icons";
+import { showPack, resetPack, rejectPackCommand, acknowledgePackSync } from "./field-pack";
 import { sfx } from "./audio";
 import { initComfort, bindComfort } from "./comfort";
 import { createFieldParty } from "./field-party";
@@ -37,7 +38,7 @@ let currentModal: string | null = null;
 let snapshot: any = null;
 let inventory: ItemInstance[] = [];
 let equipped: Record<string, string | undefined> = {};
-let bagSelectedUid: string | null = null;
+let modalOpener: HTMLElement | null = null;
 let gold = 0;
 let hp = 0;
 let mp = 0;
@@ -295,6 +296,10 @@ function bindUI() {
     if ($("auth").classList.contains("hidden") === false) return;
     const active = document.activeElement as HTMLElement | null;
     const typing = !!active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT");
+    if (e.key==="Tab" && currentModal) {
+      const nodes=Array.from($("modal").querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, [tabindex='0']")).filter(n=>n.getClientRects().length);
+      const first=nodes[0],last=nodes[nodes.length-1];if(first && (e.shiftKey?(active===first||!$("modal").contains(active)):(active===last||!$("modal").contains(active)))){e.preventDefault();(e.shiftKey?last:first).focus();}return;
+    }
     if (e.key === "Escape") {
       if (typing) { active!.blur(); return; }
       if (currentModal) { closeModal(); e.preventDefault(); }
@@ -373,6 +378,7 @@ function connect() {
     window.clearInterval(heartbeat);
     if (socket !== sock) return;
     connected = false; bridge.combatTiming = false;
+    if (currentModal==="inventory") renderInventory();
     refreshEnabled();
     if (!username || signingOut || event.code === 4004) return;
     if (event.code === 4003) { showAuth("登录已失效，请重新登录。"); return; }
@@ -440,6 +446,7 @@ function onMessage(msg: any) {
       refreshEnabled();
       break;
     case "sync":
+      acknowledgePackSync();
       applySync(msg);
       break;
     case "s":
@@ -472,6 +479,7 @@ function onMessage(msg: any) {
       appendChat(msg);
       break;
     case "toast":
+      if(currentModal==="inventory" && rejectPackCommand(String(msg.msg??""))) renderInventory();
       toast(String(msg.msg ?? ""));
       break;
     case "partyMark": fieldParty.receive(msg); break;
@@ -806,15 +814,18 @@ function clearInvites() {
 // ---------- modal ----------
 function openModal(kind: string) {
   if (kind === "trade" && isDead()) return;
+  if (!currentModal) modalOpener = fieldPanel ? $("menuToggle") : document.activeElement as HTMLElement;
   currentModal = kind;
   if (fieldPanel) setFieldPanel(null);
   const modal = $("modal");
   modal.classList.remove("hidden");
+  modal.dataset.kind = kind;
+  $("modalClose").focus({ preventScroll: true });
   const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明", ending: "通关纪念" };
   $("modalTitle").textContent = titles[kind] || "";
   refreshEnabled();
   if (kind === "inventory") {
-    if (!bagSelectedUid || !inventory.some((i) => i.uid === bagSelectedUid)) bagSelectedUid = inventory[0]?.uid ?? null;
+    resetPack();
     renderInventory();
   }
   else if (kind === "social") { renderSocial(); send({ t: "social", action: "list" }); }
@@ -828,10 +839,11 @@ function openModal(kind: string) {
 
 function closeModal() {
   currentModal = null;
-  bagSelectedUid = null;
+  resetPack();
   $("modal").classList.add("hidden");
   $("modalBody").innerHTML = "";
-  refreshEnabled();
+  if (modalOpener?.isConnected && modalOpener !== document.body) modalOpener.focus({ preventScroll:true });
+  modalOpener = null; refreshEnabled();
 }
 
 function renderTravel() {
@@ -857,130 +869,9 @@ function renderTravel() {
 }
 
 function renderInventory() {
-  if (currentModal !== "inventory") return;
-  const body = $("modalBody");
-  if (bagSelectedUid && !inventory.some((i) => i.uid === bagSelectedUid)) bagSelectedUid = null;
-  if (!bagSelectedUid) bagSelectedUid = inventory[0]?.uid ?? null;
-  const selected = inventory.find((i) => i.uid === bagSelectedUid) ?? null;
-  body.innerHTML = "";
-  const st = stats || deriveStats(inventory, equipped);
-  const wrap = el("div", "inv-grid");
-
-  // 左列：装备槽 + 属性
-  const left = el("section", "inv-col");
-  left.appendChild(el("h3", "", "已装备"));
-  const slots = el("div", "equip-slots");
-  for (const slot of EQUIP_SLOTS) {
-    const inst = inventory.find((i) => i.uid === equipped[slot]);
-    const def = inst ? ITEMS[inst.itemId] : null;
-    const row = el("div", "equip-slot");
-    row.appendChild(iconFor(def?.id, 36));
-    const info = el("div", "item-info");
-    const eqName = el("div", "item-name", `${SLOT_NAMES[slot]}：${def ? instName(inst) : "空"}`);
-    const eqQ = qualitySpan(inst?.q);
-    if (eqQ) eqName.appendChild(eqQ);
-    info.appendChild(eqName);
-    const eqDesc = def ? def.desc + (inst?.affixes?.length ? ` ｜ ${inst.affixes.map(affixText).join("、")}` : "") : slot === "spell" ? "未装备法术。宝箱里可以找到火球术、治愈之光、闪现、连锁闪电与霜爆。" : "未装备";
-    info.appendChild(el("div", "item-desc", eqDesc));
-    row.appendChild(info);
-    if (def) {
-      const off = el("button", "btn small", "卸下");
-      off.onclick = () => send({ t: "equip", uid: null, slot });
-      row.appendChild(off);
-    }
-    slots.appendChild(row);
-  }
-  left.appendChild(slots);
-  left.appendChild(el("h3", "", "当前属性"));
-  const stBox = el("div", "stats");
-  const statRows: [string, string][] = [
-    ["武器伤害", `${st.dmg}${st.projectile === "arrow" ? "（箭矢）" : st.projectile === "bolt" ? "（奥术飞弹）" : ""}`],
-    ["攻击间隔", `${st.cd.toFixed(2)} 秒`],
-    ["暴击率", `${Math.round((st.crit || 0) * 100)}%`],
-    ["攻击距离", st.projectile ? "远程" : `${Math.round(st.range || 0)} 码`],
-    ["生命上限", `${st.maxHp}`],
-    ["法力上限", `${st.maxMp}`],
-    ["减伤", `${Math.round((st.dr || 0) * 100)}%`],
-    ["闪避", `${Math.round((st.dodge || 0) * 100)}%`],
-    ["吸血", `${Math.round((st.lifesteal || 0) * 100)}%`],
-    ["濒死增伤", `${Math.round((st.lowHpBonus || 0) * 100)}%`],
-    ["移动速度", `${Math.round(st.speed || 0)}`],
-    ["法力回复", `${st.manaRegen}/秒`],
-    ["法术强度", `×${(st.spellPower || 1).toFixed(2)}`],
-  ];
-  for (const [k, v] of statRows) {
-    const r = el("div", "stat-row");
-    r.append(el("span", "muted", k), el("span", "stat-val", v));
-    stBox.appendChild(r);
-  }
-  if (st.slow && st.slowMs) {
-    const r = el("div", "stat-row");
-    r.append(el("span", "muted", "命中减速"), el("span", "stat-val", `${Math.round(st.slow * 100)}% · ${(st.slowMs / 1000).toFixed(1)} 秒`));
-    stBox.appendChild(r);
-  }
-  left.appendChild(stBox);
-  wrap.appendChild(left);
-
-  // 右列：背包
-  const right = el("section", "inv-col");
-  right.appendChild(el("h3", "", `背包（${inventory.length} 件）`));
-  right.appendChild(el("p", "muted bag-tip", "点击格子选择物品"));
-  const grid = el("div", "bag-grid");
-  for (const inst of inventory) {
-    const def = ITEMS[inst.itemId];
-    if (!def) continue;
-    const isEquipped = equipped[def.slot] === inst.uid;
-    const isSelected = selected?.uid === inst.uid;
-    const slotBtn = el("button", `bag-slot q-${inst.q || 0}${isEquipped ? " equipped" : ""}${isSelected ? " selected" : ""}`) as HTMLButtonElement;
-    slotBtn.type = "button";
-    slotBtn.title = `${instName(inst)} · ${SLOT_NAMES[def.slot]} · ${def.desc}`;
-    slotBtn.setAttribute("aria-label", `${instName(inst)}，${SLOT_NAMES[def.slot]}${inst.q ? `，${QUALITY_NAMES[inst.q] ?? ""}` : ""}${isEquipped ? "，已装备" : ""}`);
-    slotBtn.setAttribute("aria-pressed", String(isSelected));
-    slotBtn.appendChild(iconFor(def.id, 36));
-    if (isEquipped) slotBtn.appendChild(el("span", "slot-equipped", "装"));
-    if (inst.q) slotBtn.appendChild(el("span", `slot-q q-${inst.q}`, ""));
-    if ((inst.plus || 0) > 0) slotBtn.appendChild(el("span", "slot-plus", `+${inst.plus}`));
-    slotBtn.onclick = () => { if (bagSelectedUid === inst.uid) return; bagSelectedUid = inst.uid; renderInventory(); };
-    grid.appendChild(slotBtn);
-  }
-  right.appendChild(grid);
-  const detail = el("div", "bag-detail");
-  if (selected && ITEMS[selected.itemId]) {
-    const sdef = ITEMS[selected.itemId];
-    const isSelEquipped = equipped[sdef.slot] === selected.uid;
-    const head = el("div", "bag-detail-head");
-    head.appendChild(iconFor(sdef.id, 32));
-    const nm = el("div", "item-name", instName(selected));
-    const qs = qualitySpan(selected.q);
-    if (qs) nm.appendChild(qs);
-    nm.appendChild(el("span", `slot-tag slot-${sdef.slot}`, SLOT_NAMES[sdef.slot]));
-    head.appendChild(nm);
-    detail.appendChild(head);
-    detail.appendChild(el("div", "item-desc", sdef.desc));
-    if (selected.affixes?.length) detail.appendChild(el("div", "affix-line", selected.affixes.map(affixText).join(" · ")));
-    const actions = el("div", "bag-detail-actions");
-    if (sdef.slot !== "spell") {
-      const plus = selected.plus || 0;
-      const er = el("div", "enhance-row");
-      const cost = enhanceCost(selected);
-      er.appendChild(el("span", "muted small-text", plus >= MAX_PLUS ? `已强化至 +${MAX_PLUS}` : `强化 +${plus + 1}：${cost} 金币`));
-      const eb = el("button", "btn small", "强化") as HTMLButtonElement;
-      eb.disabled = plus >= MAX_PLUS || gold < cost;
-      eb.title = plus >= MAX_PLUS ? "已达最大强化等级" : `花费 ${cost} 金币提升一阶强化`;
-      eb.onclick = () => send({ t: "enhance", uid: selected.uid });
-      er.appendChild(eb);
-      actions.appendChild(er);
-    }
-    const btn = el("button", "btn small", isSelEquipped ? "卸下" : "装备");
-    btn.onclick = () => isSelEquipped ? send({ t: "equip", uid: null, slot: sdef.slot }) : send({ t: "equip", uid: selected.uid, slot: sdef.slot });
-    actions.appendChild(btn);
-    detail.appendChild(actions);
-  } else {
-    detail.appendChild(el("p", "muted", "背包空空如也。"));
-  }
-  right.appendChild(detail);
-  wrap.appendChild(right);
-  body.appendChild(wrap);
+  if(currentModal!=="inventory")return;
+  showPack($("modalBody"), {items:inventory, equipped, gold, name:username??"", ready:connected&&!isDead(),
+    equip:(uid,slot)=>send({t:"equip",uid,slot}), enhance:uid=>send({t:"enhance",uid})});
 }
 
 function renderSocial() {
@@ -1290,6 +1181,7 @@ function renderHelp() {
   body.innerHTML = `
   <div class="help">
     <div id="comfortPanel"></div>
+    <div class="comfort-row appearance-row" role="group" aria-label="本机角色外观"><span>本机角色外观</span><button type="button" class="btn" data-look="ranger">轻甲游侠</button><button type="button" class="btn" data-look="legacy">原版角色</button></div>
     <h3>行走诊断</h3>
     <button class="btn" id="motionDiagToggle" aria-pressed="${motionDiag.enabled}">${motionDiag.enabled ? "关闭" : "开启"}本机诊断</button>
     <p class="hint">仅在本机显示最近五秒的帧率、长帧及世界更新间隔，不上传数据。请在持续走路时观察；站着不动时服务器可能不发更新，间隔不是网络延迟。</p>
@@ -1338,6 +1230,10 @@ function renderHelp() {
     </ul>
   </div>`;
   bindComfort($("comfortPanel"));
+  let look="ranger";try {look=localStorage.getItem("sword.localLook")==="legacy"?"legacy":"ranger";} catch {}
+  const lookBtns=Array.from(body.querySelectorAll<HTMLButtonElement>("[data-look]"));
+  const markLook=()=>lookBtns.forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.look===look)));
+  markLook();for(const b of lookBtns)b.onclick=()=>{look=b.dataset.look!;try{localStorage.setItem("sword.localLook",look)}catch{}markLook();window.dispatchEvent(new CustomEvent("sword-local-look",{detail:look}));};
   $("motionDiagToggle").onclick = () => { motionDiag.set(!motionDiag.enabled); renderHelp(); };
 }
 

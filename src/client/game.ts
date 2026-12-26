@@ -6,6 +6,8 @@ import {
   WorldFlags, defaultFlags, canStand,
 } from "../shared/map";
 import { ITEMS } from "../shared/items";
+import { terrain, landInlays, flora } from "./jade-world";
+import { rangerFrame } from "./ranger-art";
 import { createTileTextures, createSpriteTextures, paletteIndex } from "./textures";
 import { InputCadence, mask, neutral, type MoveKeys } from "../shared/cadence";
 import { sfx } from "./audio";
@@ -62,6 +64,7 @@ interface PlayerView {
   py: number;
   actionUntil: number;
   hurtUntil: number;
+  visualStrike?: { aim: number; end: number }; // Cosmetic, never sent.
   playback?: RemotePlayback;
   lagTag?: Phaser.GameObjects.Text;
   nextGhostAt?: number;
@@ -87,6 +90,7 @@ interface EnemyView {
   tx: number;
   ty: number;
   data: any;
+  tagDx?: number; tagDy?: number; // display displacement only; bars move with their own label
   kickX: number;
   kickY: number;
   kvx: number;
@@ -301,6 +305,7 @@ export class GameScene extends Phaser.Scene {
           const batch = this.pve.predictAttack(aid, performance.now(), origin, stats, usedAim, targets);
           if (batch) this.showPrediction(batch);
         }
+        v.visualStrike = {aim: usedAim, end: this.time.now + 170};
         this.swingFx(v.sprite.x, v.sprite.y, usedAim, v.data.w ?? "fist", def?.range ?? 40);
       } else {
         this.castFx(v.sprite.x, v.sprite.y, usedAim);
@@ -314,6 +319,8 @@ export class GameScene extends Phaser.Scene {
     for (const other of this.players.values()) if (other !== v && other.playback) playerDelay = Math.max(playerDelay, other.playback.bufferMs);
     bridge.send({ t: kind, aim: usedAim, lag: combatClock.rewindMs(), lagP: combatClock.rewindMs(playerDelay), ...(aid ? { aid } : {}) });
   }
+  private rangerOn = true;
+  private syncLook = () => { try { this.rangerOn = localStorage.getItem("sword.localLook") !== "legacy"; } catch { this.rangerOn = true; } };
   private cadence = new InputCadence();
   resetInputSession() {
     this.actions.reset(); this.telegraphs.clear(); this.pve.reset();
@@ -367,6 +374,8 @@ export class GameScene extends Phaser.Scene {
 
   create() {
     bridge.scene = this;
+    this.syncLook(); window.addEventListener("sword-local-look", this.syncLook);
+    this.events.once("shutdown", () => window.removeEventListener("sword-local-look", this.syncLook));
     this.players.clear();
     this.enemies.clear();
     this.projectiles.clear();
@@ -387,7 +396,8 @@ export class GameScene extends Phaser.Scene {
     createSpriteTextures(this);
     this.buildGround();
     this.buildProps();
-    this.telegraphGfx = this.add.graphics().setDepth(1200);
+    // Even the southern palace is > 2000 world pixels; warnings stay above actors but below names.
+    this.telegraphGfx = this.add.graphics().setDepth(5200);
 
     this.bars = this.add.graphics().setDepth(5400);
     this.hurtOverlay = this.add.rectangle(0, 0, this.scale.width, this.scale.height, 0xff2a2a, 0.2)
@@ -459,35 +469,11 @@ export class GameScene extends Phaser.Scene {
     if (!tex) return;
     const ctx = tex.getContext();
     ctx.imageSmoothingEnabled = false;
-    const img = (key: string) => this.textures.get(key).getSourceImage() as CanvasImageSource;
-    const flowerColors = ["#ffe066", "#ff8fa3", "#c7b3ff", "#ffffff"];
     for (let ty = 0; ty < MAP_H; ty++) {
       for (let tx = 0; tx < MAP_W; tx++) {
         const t = MAP[ty][tx];
-        const v = (tx * 7 + ty * 13) % 3;
-        let key = `t_grass_${v}`;
-        if (t === T.Dirt || t === T.Vine) key = `t_dirt_${v}`;
-        else if (t === T.Stone || t === T.Crack || t === T.RuneGate) key = `t_stone_${v}`;
-        else if (t === T.Thorn) key = `t_grass_${v}`;
-        else if (t === T.Sand) key = `t_sand_${v}`;
-        else if (t === T.Water) key = `t_water_${v}`;
-        else if (t === T.Wall) key = `t_wall_${v}`;
-        else if (t === T.Void) key = `t_void_${v}`;
-        else if (t === T.StarFloor || t === T.StarGate || t === T.StarDoor || t === T.StarSeal) key = `t_star_${v}`;
-        ctx.drawImage(img(key), tx * TILE, ty * TILE);
-        if (t === T.Flower) {
-          for (let i = 0; i < 5; i++) {
-            const fx = tx * TILE + 4 + ((tx * 13 + ty * 7 + i * 17) % 22);
-            const fy = ty * TILE + 4 + ((tx * 5 + ty * 11 + i * 23) % 22);
-            ctx.fillStyle = "#2c5f3b";
-            ctx.fillRect(fx + 1, fy + 2, 1, 3);
-            ctx.fillStyle = flowerColors[(tx + ty + i) % flowerColors.length];
-            ctx.fillRect(fx, fy, 3, 2);
-            ctx.fillRect(fx + 1, fy - 1, 1, 4);
-            ctx.fillStyle = "#fff4c2";
-            ctx.fillRect(fx + 1, fy, 1, 1);
-          }
-        }
+        terrain(ctx, tx, ty, t);
+        flora(ctx, tx, ty, t);
         if (t === T.StarFloor || t === T.StarSeal) {
           const r = (tx * 37 + ty * 53) % 11;
           if (r < 4) {
@@ -525,6 +511,7 @@ export class GameScene extends Phaser.Scene {
         }
       }
     }
+    landInlays(ctx);
     // 竞技场地面纹章
     ctx.save();
     const ax = ARENA.x0 * TILE, ay = ARENA.y0 * TILE;
@@ -553,9 +540,14 @@ export class GameScene extends Phaser.Scene {
       for (let tx = 0; tx < MAP_W; tx++) {
         if (MAP[ty][tx] !== T.Tree) continue;
         const x = tx * TILE + 16, y = ty * TILE + 32;
-        this.add.image(x, y, "tree").setOrigin(0.5, 1).setDepth(y);
+        // These two southern facades replace tree art, never the blocking tiles.
+        const look = tx === 13 && ty === 15 ? "house_jade" : tx === 6 && ty === 16 ? "house_clay" :
+          `canopy_${ty >= 38 && tx < 25 ? 3 : (tx + 3 * ty) % 3}`;
+        this.add.image(x, y, look).setOrigin(0.5, 1).setDepth(y);
       }
     }
+    // Decorative overhead festival bunting at the northern approach.
+    this.add.image(10.5 * TILE, 4.0 * TILE, "mended_flags").setOrigin(.5,0).setDepth(4.9 * TILE);
     // 藤蔓
     this.vineSprites = VINE_TILES.map((v) => {
       const x = v.tx * TILE + 16, y = v.ty * TILE + 16;
@@ -566,7 +558,7 @@ export class GameScene extends Phaser.Scene {
     this.boulderSprite = this.add.image(bx, by, "boulder").setOrigin(0.5, 0.8).setDepth(by);
     // 神龛
     for (const s of SHRINE_POS_LIST) {
-      this.add.image(s.x, s.y + 8, "shrine").setOrigin(0.5, 0.8).setDepth(s.y + 8);
+      this.add.image(s.x, s.y + 8, `pavilion_${s.id}`).setOrigin(0.5, 0.88).setDepth(s.y + 8);
       this.add.ellipse(s.x, s.y + 12, 52, 20, 0x8fd3ff, 0.12).setDepth(s.y - 1);
     }
     // 区域门：腐沼荆棘与洞窟符文门
@@ -585,7 +577,7 @@ export class GameScene extends Phaser.Scene {
     this.totemSprite = this.add.image(TOTEM_POS.x, TOTEM_POS.y + 6, "totem").setOrigin(0.5, 0.82).setDepth(TOTEM_POS.y + 6);
     // 宝箱
     for (const c of CHEST_POS) {
-      const img = this.add.image(c.x, c.y + 6, "chest").setOrigin(0.5, 0.85).setDepth(c.y + 6);
+      const img = this.add.image(c.x, c.y + 6, `cache_${c.id}`).setOrigin(0.5, 0.85).setDepth(c.y + 6);
       this.chestSprites.set(c.id, img);
     }
     // 星陨天宫：星门、核心结界与观星台星盘
@@ -644,7 +636,7 @@ export class GameScene extends Phaser.Scene {
   setOpened(opened: string[]) {
     bridge.opened = [...opened];
     this.openedSeen = new Set(opened);
-    for (const [id, img] of this.chestSprites) img.setTexture(opened.includes(id) ? "chest_open" : "chest");
+    for (const [id, img] of this.chestSprites) img.setTexture(`cache_${id}${opened.includes(id) ? "_open" : ""}`);
   }
 
   applyFlags(flags: Partial<WorldFlags>) {
@@ -931,7 +923,7 @@ export class GameScene extends Phaser.Scene {
         case "swing": {
           if (predicted) break; // local wind-up already drew the swing
           const swinger = this.players.get(m.user);
-          if (swinger) swinger.actionUntil = this.time.now + 170;
+          if (swinger) { swinger.actionUntil = this.time.now + 170; swinger.visualStrike = { aim: m.aim, end: swinger.actionUntil }; }
           this.swingFx(m.x, m.y, m.aim, m.weapon, m.range);
           break;
         }
@@ -1314,7 +1306,15 @@ export class GameScene extends Phaser.Scene {
       v.px = v.sprite.x;
       v.py = v.sprite.y;
       v.moving = Math.hypot(mdx, mdy) > 0.12;
-      if (v.moving) v.dir = dirFromVector(mdx, mdy, v.dir);
+      if (isLocal) {
+        // Reconciliation can slide a stationary sprite a pixel backwards after
+        // release. It must not turn the avatar or keep its walking pose alive.
+        const walking = bridge.enabled && !v.data.dead ? mask(keys) : 0;
+        const intentX = Number(!!(walking & 8)) - Number(!!(walking & 4));
+        const intentY = Number(!!(walking & 2)) - Number(!!(walking & 1));
+        if (intentX || intentY) v.dir = dirFromVector(intentX,intentY,v.dir);
+        else v.moving = false;
+      } else if (v.moving) v.dir = dirFromVector(mdx, mdy, v.dir);
       v.animT += dt;
       v.sprite.setDepth(v.sprite.y);
       if (v.data.dead) {
@@ -1328,7 +1328,18 @@ export class GameScene extends Phaser.Scene {
         const frame = now < v.hurtUntil ? "hurt"
           : now < v.actionUntil ? "attack"
           : v.moving ? (Math.floor(v.animT * 8) % 2 ? "walk1" : "walk2") : "idle";
-        const key = `${v.base}_${v.dir}_${frame}`;
+        let key = `${v.base}_${v.dir}_${frame}`;
+        if (isLocal && this.rangerOn) {
+          let direction = v.dir;
+          let pose: typeof frame | "wind" | "follow" = frame;
+          const strike = v.visualStrike;
+          if (frame === "attack" && strike && strike.end > now && Number.isFinite(strike.aim)) {
+            direction = dirFromVector(Math.cos(strike.aim), Math.sin(strike.aim), direction);
+            const remaining = strike.end - now;
+            pose = remaining > 115 ? "wind" : remaining < 55 ? "follow" : "attack";
+          }
+          key = rangerFrame(this, direction, pose, v.data.w);
+        }
         if (this.textures.exists(key) && v.sprite.texture.key !== key) v.sprite.setTexture(key);
       }
       const top = v.sprite.y - v.sprite.height * 0.82;
@@ -1489,39 +1500,6 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    // 血条
-    const g = this.bars;
-    g.clear();
-    for (const e of this.enemies.values()) {
-      if (e.data.dead) continue;
-      if (e.data.maxShield > 0 && e.dispShield > 0) {
-        const cx = e.sprite.x;
-        const cy = e.sprite.y - e.sprite.height * 0.38;
-        const r = Math.max(15, e.sprite.height * 0.46);
-        g.lineStyle(3, 0x0b1d2c, 0.55);
-        g.strokeCircle(cx, cy, r);
-        g.lineStyle(2, 0x7fe7ff, 0.85);
-        g.beginPath();
-        g.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, e.dispShield / e.data.maxShield));
-        g.strokePath();
-      }
-      if (e.data.isBoss) continue;
-      if (e.dispHp >= e.data.maxHp) continue;
-      const heavy = e.data.type === "troll" || e.data.type === "wolf" || e.data.elite;
-      const w = heavy ? 40 : 28;
-      const bx = e.sprite.x - w / 2;
-      const by = e.sprite.y - e.sprite.height * 0.82 - (e.label ? 16 : 8);
-      g.fillStyle(0x000000, 0.65); g.fillRect(bx - 1, by - 1, w + 2, 6);
-      g.fillStyle(e.data.elite ? 0xf0a43a : 0xe14b4b, 1); g.fillRect(bx, by, Math.max(0, w * e.dispHp / e.data.maxHp), 4);
-    }
-    for (const v of this.players.values()) {
-      if (v === this.local || v.data.dead || v.data.hp >= v.data.maxHp) continue;
-      const bx = v.sprite.x - 14;
-      const by = v.sprite.y - v.sprite.height * 0.82 - 6;
-      g.fillStyle(0x000000, 0.65); g.fillRect(bx - 1, by - 1, 30, 5);
-      g.fillStyle(0x61d68a, 1); g.fillRect(bx, by, 28 * Math.max(0, v.data.hp / v.data.maxHp), 3);
-    }
-
     // 交互提示与瞄准点
     let hint = "";
     if (local && bridge.enabled && !local.data.dead) {
@@ -1548,10 +1526,78 @@ export class GameScene extends Phaser.Scene {
       }
     }
     if (hint && local) {
-      this.hint.setText(touchLayout.matches ? hint.replace("按 E", "点「交互」") : hint).setPosition(local.sprite.x, local.sprite.y - 44).setVisible(true);
+      let msg = touchLayout.matches ? hint.replace("按 E","点「交互」") : hint;
+      if (cam.worldView.width < 390) msg = msg.replace("（","\n（").replace("，退去","\n退去");
+      if (this.hint.text !== msg) this.hint.setText(msg);
+      const hw = this.hint.displayWidth/2, view = cam.worldView;
+      this.hint.setPosition(Phaser.Math.Clamp(local.sprite.x,view.left+hw+3,view.right-hw-3),
+        Math.max(view.top+this.hint.displayHeight+3, local.label.y-local.label.displayHeight-5)).setVisible(true);
     } else {
       this.hint.setVisible(false);
     }
+
+    // Lay out only visible text. Keep readable name + bar together; when an
+    // overhead label already fits it remains at the original world position.
+    type Box = [number, number, number, number];
+    const occupied: Box[] = [];
+    const view = cam.worldView;
+    const titleBox = (label: Phaser.GameObjects.Text):Box =>
+      [label.x-label.displayWidth/2-2,label.y-label.displayHeight-2,label.x+label.displayWidth/2+2,label.y+2];
+    if (local && !local.data.dead) {
+      occupied.push([local.sprite.x-17,local.sprite.y-local.sprite.height*.82-1,local.sprite.x+17,local.sprite.y+6], titleBox(local.label));
+      if (this.hint.visible) occupied.push(titleBox(this.hint));
+    }
+    for (const e of this.enemies.values()) {
+      e.tagDx = e.tagDy = 0;
+      const t = e.label;
+      if (!t || !t.visible || e.data.dead || e.sprite.x<view.left-12 || e.sprite.x>view.right+12 ||
+          e.sprite.y<view.top-12 || e.sprite.y>view.bottom+25) continue;
+      const x0=t.x,y0=t.y,hw=t.displayWidth/2,hh=t.displayHeight;
+      const barBelow = !e.data.isBoss && e.dispHp<e.data.maxHp ? 8 : 2;
+      let placed: Box|undefined;
+      for (let n=0;n<30&&!placed;n++) {
+        const row=n%10,column=Math.floor(n/10);
+        const x=Phaser.Math.Clamp(x0+(column===1?-1:column===2?1:0)*(hw+24),view.left+hw+3,view.right-hw-3);
+        const y=Phaser.Math.Clamp(y0-row*(hh+barBelow+2),view.top+hh+4,view.bottom-barBelow-3);
+        const bounds:Box=[x-hw-2,y-hh-2,x+hw+2,y+barBelow];
+        if (occupied.some(b=>bounds[0]<b[2]&&bounds[2]>b[0]&&bounds[1]<b[3]&&bounds[3]>b[1])) continue;
+        e.tagDx=x-x0;e.tagDy=y-y0;t.setPosition(x,y);placed=bounds;
+      }
+      if (placed) occupied.push(placed);
+    }
+    // 血条
+    const g = this.bars;
+    g.clear();
+    for (const e of this.enemies.values()) {
+      if (e.data.dead) continue;
+      if (e.data.maxShield > 0 && e.dispShield > 0) {
+        const cx = e.sprite.x;
+        const cy = e.sprite.y - e.sprite.height * 0.38;
+        const r = Math.max(15, e.sprite.height * 0.46);
+        g.lineStyle(3, 0x0b1d2c, 0.55);
+        g.strokeCircle(cx, cy, r);
+        g.lineStyle(2, 0x7fe7ff, 0.85);
+        g.beginPath();
+        g.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, e.dispShield / e.data.maxShield));
+        g.strokePath();
+      }
+      if (e.data.isBoss) continue;
+      if (e.dispHp >= e.data.maxHp) continue;
+      const heavy = e.data.type === "troll" || e.data.type === "wolf" || e.data.elite;
+      const w = heavy ? 40 : 28;
+      const bx = e.sprite.x - w / 2 + (e.tagDx || 0);
+      const by = e.sprite.y - e.sprite.height * 0.82 - (e.label ? 16 : 8) + (e.tagDy || 0);
+      g.fillStyle(0x000000, 0.65); g.fillRect(bx - 1, by - 1, w + 2, 6);
+      g.fillStyle(e.data.elite ? 0xf0a43a : 0xe14b4b, 1); g.fillRect(bx, by, Math.max(0, w * e.dispHp / e.data.maxHp), 4);
+    }
+    for (const v of this.players.values()) {
+      if (v === this.local || v.data.dead || v.data.hp >= v.data.maxHp) continue;
+      const bx = v.sprite.x - 14;
+      const by = v.sprite.y - v.sprite.height * 0.82 - 6;
+      g.fillStyle(0x000000, 0.65); g.fillRect(bx - 1, by - 1, 30, 5);
+      g.fillStyle(0x61d68a, 1); g.fillRect(bx, by, 28 * Math.max(0, v.data.hp / v.data.maxHp), 3);
+    }
+
     if (local && bridge.enabled && !local.data.dead) {
       this.aimDot.setPosition(local.sprite.x + Math.cos(aim) * 36, local.sprite.y - 8 + Math.sin(aim) * 36).setVisible(true);
     } else {
