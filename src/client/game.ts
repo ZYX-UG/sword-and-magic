@@ -8,10 +8,14 @@ import {
 import { ITEMS } from "../shared/items";
 import { terrain, landInlays, flora } from "./jade-world";
 import { rangerFrame } from "./ranger-art";
+import { CombatVfx } from "./combat-vfx";
+import { tumbleCel, tumbleAtlas, TUMBLE_END } from "./tumble-art";
 import { createTileTextures, createSpriteTextures, paletteIndex } from "./textures";
 import { InputCadence, mask, neutral, type MoveKeys } from "../shared/cadence";
 import { sfx } from "./audio";
 import { touchLayout } from "./touch";
+import { MotionLease } from "./motion-lease";
+import { MAX_REWIND_PEERS } from "../shared/target-rewind";
 import { WalkPreview } from "./walk-preview";
 import { WalkReplay } from "./walk-replay";
 import { DashPreview, DASH_COOLDOWN_MS, DASH_MS } from "./dash-preview";
@@ -64,6 +68,8 @@ interface PlayerView {
   py: number;
   actionUntil: number;
   hurtUntil: number;
+  tumble?: { start:number; dir:Dir; remote:boolean; nextGhost:number; dust:boolean; received:number };
+  lastTumbleAt?:number;
   visualStrike?: { aim: number; end: number }; // Cosmetic, never sent.
   playback?: RemotePlayback;
   lagTag?: Phaser.GameObjects.Text;
@@ -181,11 +187,12 @@ export class GameScene extends Phaser.Scene {
   private aim = 0;
   private stickX = 0;
   private stickY = 0;
+  private motionLease = new MotionLease();
   private walkPreview = new WalkPreview();
   private replay = new WalkReplay();
   private dash = new DashPreview();
   private nextDashAt = 0;
-  private nextGhostAt = 0;
+
   private actions = new ActionLedger();
   private suspendWalk(now: number, ms = 0) {
     this.walkPreview.suspend(now, ms);
@@ -195,20 +202,33 @@ export class GameScene extends Phaser.Scene {
   private facingByTouch = touchLayout.matches;
   useMouseAim() { this.facingByTouch = false; }
 
-  private cancelDash() {
+  private cancelDash(keepAppearance=false) {
+    if (!keepAppearance && this.local) this.local.tumble=undefined;
     this.dash.cancel();
     this.local?.sprite.setScale(1, 1);
   }
 
   private dashGhost(v: PlayerView, life = 160, alpha = 0.34, squash = true) {
     try {
-      const g = this.add.image(v.sprite.x, v.sprite.y, v.sprite.texture.key)
+      const g = this.add.image(v.sprite.x, v.sprite.y, v.sprite.texture.key, v.sprite.frame.name)
         .setOrigin(0.5, 0.82).setDepth(v.sprite.depth - 1).setAlpha(alpha).setTint(0x9fe8ff)
         .setScale(squash ? v.sprite.scaleX : 1, squash ? v.sprite.scaleY : 1);
       this.tweens.add({ targets: g, alpha: 0, duration: life, ease: "Quad.easeOut", onComplete: () => g.destroy() });
     } catch { /* trail is cosmetic only */ }
   }
 
+  private landingDust(v: PlayerView, dir:Dir) {
+    const view=this.cameras.main.worldView;
+    if(!view.contains(v.sprite.x,v.sprite.y))return;
+    const g=this.add.graphics({x:v.sprite.x,y:v.sprite.y+1}).setDepth(v.sprite.depth-.5);
+    const light=shakeFactor()<.5, dx=dir==="left"?1:dir==="right"?-1:0, dy=dir==="up"?1:dir==="down"?-1:0;
+    for(let i=0;i<(light?2:4);i++){const side=i%2?-1:1;
+      const x=dx*(4+i*2)+(dy?side*(4+i):side*2),y=dy*(2+i)+(dx?side:0);
+      g.fillStyle(i%2?0xb5a079:0x917d60,.6).fillRect(x,y,light?2:3,2);
+      if(!light)g.fillStyle(0xdfce9b,.58).fillRect(x+1,y-1,2,1);
+    }
+    this.tweens.add({targets:g,x:g.x+dx*5,y:g.y-3+dy*2,alpha:0,duration:light?95:150,onComplete:()=>g.destroy()});
+  }
   private startLocalDash(v: PlayerView, keys: MoveKeys, aim: number, now: number) {
     const walk = mask(keys);
     let dx = (walk & 8 ? 1 : 0) - (walk & 4 ? 1 : 0);
@@ -216,9 +236,9 @@ export class GameScene extends Phaser.Scene {
     if (!dx && !dy) { dx = Math.cos(aim); dy = Math.sin(aim); }
     this.dash.begin(v.sprite, dx, dy, now);
     this.nextDashAt = now + DASH_COOLDOWN_MS;
-    this.nextGhostAt = now + 30;
+    v.tumble = {start:now,dir:dirFromVector(dx,dy,v.dir),remote:false,nextGhost:now+42,dust:false,received:now};
     this.suspendWalk(now, DASH_MS);
-    this.burst(v.sprite.x, v.sprite.y - 6, 0x9fe8ff, 8, 70);
+    // Compact tuck begins on the input frame; never wait for the dash echo.
     sfx.play("dash");
     bridge.send({ t: "dash", aim });
   }
@@ -262,7 +282,6 @@ export class GameScene extends Phaser.Scene {
     return out;
   }
   private showPrediction(batch: PredictBatch) {
-    let any = false;
     for (const h of batch.active) {
       const e = this.enemies.get(h.targetId);
       if (!e) continue;
@@ -272,10 +291,9 @@ export class GameScene extends Phaser.Scene {
       // Visual stagger only: the authoritative knockback slide arrives in snapshots.
       e.kvx += h.kvx * 0.45; e.kvy += h.kvy * 0.45;
       e.hurtUntil = this.time.now + 140;
-      this.burst(e.sprite.x, e.sprite.y - 12, 0xffe2a0, 5, 100);
-      any = true;
+      // Damage estimates remain instant; only an authoritative hit creates the impact.
     }
-    if (any) sfx.play("hit");
+
   }
   private onPredictionAck(res: { rolledBack: string[] }) {
     for (const id of res.rolledBack) {
@@ -305,26 +323,43 @@ export class GameScene extends Phaser.Scene {
           const batch = this.pve.predictAttack(aid, performance.now(), origin, stats, usedAim, targets);
           if (batch) this.showPrediction(batch);
         }
-        v.visualStrike = {aim: usedAim, end: this.time.now + 170};
-        this.swingFx(v.sprite.x, v.sprite.y, usedAim, v.data.w ?? "fist", def?.range ?? 40);
+        v.visualStrike = {aim, end: this.time.now + 170};
+        this.swingFx(v.sprite.x, v.sprite.y, aim, v.data.w ?? "fist", def?.range ?? 40);
       } else {
-        this.castFx(v.sprite.x, v.sprite.y, usedAim);
+        this.castFx(v.sprite.x, v.sprite.y, usedAim, sp?.type ?? "");
         if (stats && sp && ["chain", "nova", "meteor"].includes(sp.type)) {
           const batch = this.pve.predictCast(aid, performance.now(), origin, stats, sp, usedAim, this.predictTargets());
           if (batch) this.showPrediction(batch);
         }
       }
     }
-    let playerDelay = 150;
-    for (const other of this.players.values()) if (other !== v && other.playback) playerDelay = Math.max(playerDelay, other.playback.bufferMs);
-    bridge.send({ t: kind, aim: usedAim, lag: combatClock.rewindMs(), lagP: combatClock.rewindMs(playerDelay), ...(aid ? { aid } : {}) });
+    const lag = combatClock.rewindMs();
+    if(kind === "attack" && v) {
+      const baseline = combatClock.rewindMs(150);
+      const nearby = [...this.players.values()].filter(o=>o!==v && !o.data.dead && o.playback)
+        .sort((a,b)=>Math.hypot(a.sprite.x-v.sprite.x,a.sprite.y-v.sprite.y)-Math.hypot(b.sprite.x-v.sprite.x,b.sprite.y-v.sprite.y))
+        .slice(0,MAX_REWIND_PEERS);
+      const lagTargets = nearby.map(o=>[o.name,combatClock.rewindMs(o.playback!.bufferMs)] as const)
+        .filter(([,ms])=>ms!==baseline);
+      // Manual aim is the sole PvP direction; ask the server to derive PvE assist separately.
+      bridge.send({ t:kind, aim, lag, lagP:baseline, ...(lagTargets.length?{lagTargets}:{}), ...(usedAim!==aim?{pveAssist:1}:{}), ...(aid?{aid}:{}) });
+    } else bridge.send({t:kind,aim,lag,...(aid?{aid}:{})});
+  }
+  private vfx?: CombatVfx;
+  private warmTumble(base:string, ranger:boolean) {
+    for (const d of ["right","left","down","up"] as const) {
+      const source=ranger?rangerFrame(this,d,"idle"):base+"_"+d+"_idle";
+      tumbleAtlas(this,source,d);
+    }
   }
   private rangerOn = true;
   private syncLook = () => { try { this.rangerOn = localStorage.getItem("sword.localLook") !== "legacy"; } catch { this.rangerOn = true; } };
   private cadence = new InputCadence();
   resetInputSession() {
+    this.vfx?.reset();
+    this.motionLease.reset(!!this.local);
     this.actions.reset(); this.telegraphs.clear(); this.pve.reset();
-    for (const v of this.players.values()) v.playback?.reset();
+    for (const v of this.players.values()) { v.playback?.reset(); v.tumble=undefined; v.lastTumbleAt=undefined; }
     for (const v of this.enemies.values()) { v.track.reset(); v.kickX = v.kickY = v.kvx = v.kvy = 0; }
     for (const v of this.projectiles.values()) v.track.reset();
     this.cancelDash(); this.cadence.reset(); this.replay.reset(); this.suspendWalk(performance.now(), 100); }
@@ -376,6 +411,8 @@ export class GameScene extends Phaser.Scene {
     bridge.scene = this;
     this.syncLook(); window.addEventListener("sword-local-look", this.syncLook);
     this.events.once("shutdown", () => window.removeEventListener("sword-local-look", this.syncLook));
+    this.vfx = new CombatVfx(this);
+    this.events.once("shutdown", () => { this.vfx = undefined; });
     this.players.clear();
     this.enemies.clear();
     this.projectiles.clear();
@@ -390,10 +427,11 @@ export class GameScene extends Phaser.Scene {
     this.telegraphs.clear();
     this.openedSeen = new Set();
     this.local = undefined;
-    this.dash.cancel(); this.nextDashAt = 0; this.nextGhostAt = 0;
+    this.dash.cancel(); this.nextDashAt = 0;
 
     createTileTextures(this);
     createSpriteTextures(this);
+    this.warmTumble("",true); // Upload four compact atlases before accepting player input.
     this.buildGround();
     this.buildProps();
     // Even the southern palace is > 2000 world pixels; warnings stay above actors but below names.
@@ -680,6 +718,7 @@ export class GameScene extends Phaser.Scene {
       if (!v) {
         const idx = paletteIndex(ps.name);
         const base = `player_${idx}`;
+        this.warmTumble(base,false); // Once per visible skin, not once per actor or roll.
         const sprite = this.add.image(ps.x, ps.y, `${base}_down_idle`).setOrigin(0.5, 0.82);
         const label = this.add.text(ps.x, ps.y - 36, ps.name, {
           fontFamily: FONT, fontSize: "13px", color: isLocal ? "#ffe08a" : "#eef4ff",
@@ -698,8 +737,15 @@ export class GameScene extends Phaser.Scene {
         if (isLocal) this.upgradeLocal(v);
       }
       const wasDead = !!v.data.dead;
+      if(!!ps.dead||wasDead!==!!ps.dead)v.tumble=undefined;
       if (isLocal) {
         const t = performance.now();
+        if (!this.motionLease.canAdvance(t)) {
+          if(this.dash.isActive) this.cancelDash();
+          this.suspendWalk(t); // never replay stale render deltas on handoff
+        }
+        this.motionLease.observe(t,!mask(this.readKeys()) && !this.dash.isActive,
+          this.replay.confirmsMotion(ps.q) || Math.hypot(ps.x-v.tx,ps.y-v.ty)>.2);
         if (this.dash.isActive && !ps.dead) {
           // Mid-roll snapshots are behind the local prediction; they keep the
           // stream marked alive but cannot move or sample the sprite.
@@ -851,29 +897,13 @@ export class GameScene extends Phaser.Scene {
   }
 
   private swingFx(x: number, y: number, aim: number, weapon: string, range?: number) {
-    const def: any = ITEMS[weapon];
-    const color = def?.color ? parseInt(def.color.slice(1), 16) : 0xffffff;
-    const projectileWeapon = def?.projectile === "bolt" || def?.projectile === "arrow";
-    const radius = projectileWeapon ? 40 : Math.min(95, (range ?? 52) * 0.72);
-    const arc = def?.arc ?? 1.3;
-    const g = this.add.graphics({ x, y }).setDepth(4400);
-    g.lineStyle(6, Number.isFinite(color) ? color : 0xffffff, 0.85);
-    g.beginPath();
-    g.arc(0, 0, radius, aim - arc / 2, aim + arc / 2);
-    g.strokePath();
-    g.lineStyle(2, 0xffffff, 0.7);
-    g.beginPath();
-    g.arc(0, 0, radius * 0.72, aim - arc / 2, aim + arc / 2);
-    g.strokePath();
-    this.tweens.add({ targets: g, alpha: 0, duration: 180, onComplete: () => g.destroy() });
+    this.vfx?.swing(x, y, aim, weapon, range);
     sfx.play("swing");
   }
-
-  private castFx(x: number, y: number, aim: number) {
-    this.burst(x + Math.cos(aim) * 18, y - 8 + Math.sin(aim) * 18, 0xff9a3d, 10, 90);
+  private castFx(x:number,y:number,aim:number,spell:string) {
+    this.vfx?.windup(x,y,aim,spell);
     sfx.play("cast");
   }
-
   // Local cooldown display follows the same press-time ledger as the wind-up.
   remainingCooldowns() {
     const now = performance.now();
@@ -911,6 +941,7 @@ export class GameScene extends Phaser.Scene {
       const res = this.pve.ack(m.aid, kind === "attack" ? "attack" : "cast", Array.isArray(m.hits) ? m.hits : []);
       if (res) this.onPredictionAck(res);
     }
+    if (["travel","respawn","blink"].includes(m.kind)) { const actor=this.players.get(m.user); if(actor)actor.tumble=undefined; }
     if ((m.kind === "travel" || m.kind === "blink") && m.user !== localName) {
       const v = this.players.get(m.user);
       if (v && Number.isFinite(m.x2) && Number.isFinite(m.y2)) {
@@ -934,6 +965,12 @@ export class GameScene extends Phaser.Scene {
           const hitEnemy = this.enemies.get(m.target);
           if (hitEnemy) hitEnemy.hurtUntil = this.time.now + 140;
           const crit = !!m.crit;
+          // HUD/HP remain server-driven. Suppress duplicate local contact packets,
+          // not separate targets or unaffiliated legacy/projectile hits without aid.
+          if (m.by === localName && this.vfx && !this.vfx.confirmContact(m.aid,m.target)) break;
+          const fire = m.projectileKind === "fireball";
+          if (fire) this.vfx?.spell({ kind:"fireball", x:m.x, y:m.y+6 });
+          this.vfx?.impact(m.x,m.y+6,{crit,shield:m.absorbed>0,hurt:isLocal,accentOnly:fire});
           const predictedHit = !isLocal && hitEnemy && m.by === localName ? this.pve.pendingHit(m.aid, m.target) : undefined;
           if (predictedHit) {
             const actual = (Number(m.dmg) || 0) + (Number(m.absorbed) || 0);
@@ -942,8 +979,7 @@ export class GameScene extends Phaser.Scene {
               const label = crit ? `暴击 ${actual}!` : `修正 ${diff > 0 ? "+" : ""}${diff}`;
               this.floatText(m.x + Math.random() * 14 - 7, m.y, label, "#ffd166", crit ? 20 : 14);
             }
-            if (crit) sfx.play("crit");
-            this.burst(m.x, m.y + 6, 0xffe2a0, crit ? 10 : 5, crit ? 160 : 110);
+            sfx.play(crit ? "crit" : fire ? "fireball" : "hit");
             break;
           }
           const color = isLocal ? "#ff8686" : crit ? "#ffd166" : "#ffffff";
@@ -954,9 +990,9 @@ export class GameScene extends Phaser.Scene {
           if (!m.absorbed || m.dmg > 0) {
             this.floatText(m.x + jitter, m.y, crit ? `${m.dmg}!` : `${m.dmg}`, color, crit ? 20 : 14);
           }
-          this.burst(m.x, m.y + 6, isLocal ? 0xff7b6b : 0xffe2a0, crit ? 10 : 5, crit ? 160 : 110);
+
           if (isLocal) { this.hurtFlash(); sfx.play("hurt"); }
-          else sfx.play(crit ? "crit" : "hit");
+          else sfx.play(crit ? "crit" : fire ? "fireball" : "hit");
           break;
         }
         case "miss": {
@@ -965,6 +1001,7 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "death": {
+          const fallen=this.players.get(m.who); if(fallen)fallen.tumble=undefined;
           if (m.who === localName) this.suspendWalk(performance.now(), 220);
           if (m.enemy) {
             if (m.boss) {
@@ -1037,12 +1074,11 @@ export class GameScene extends Phaser.Scene {
           if (predicted) break; // local wind-up already played the cast cue
           const caster = this.players.get(m.user);
           if (caster) caster.actionUntil = this.time.now + 220;
-          this.castFx(m.x, m.y, m.aim);
+          this.castFx(m.x, m.y, m.aim, m.spell ?? "");
           break;
         }
         case "fireball": {
-          this.burst(m.x, m.y, 0xff7b2d, 26, 190);
-          this.burst(m.x, m.y, 0xffe08a, 12, 110);
+          this.vfx?.spell(m);
           const d = Math.hypot((this.local?.sprite.x ?? -9999) - m.x, (this.local?.sprite.y ?? -9999) - m.y);
           if (d < 260) this.screenShake(140, 0.007);
           sfx.play("fireball");
@@ -1052,7 +1088,7 @@ export class GameScene extends Phaser.Scene {
           const healer = this.players.get(m.user);
           if (healer && !predicted) healer.actionUntil = this.time.now + 200;
           this.floatText(m.x, m.y - 28, `+${m.amount}`, "#7dffb2", 17);
-          this.burst(m.x, m.y - 8, 0x7dffb2, 16, 70);
+          this.vfx?.spell(m);
           sfx.play("heal");
           break;
         }
@@ -1061,14 +1097,7 @@ export class GameScene extends Phaser.Scene {
             this.suspendWalk(performance.now(), 220);
             this.local.sprite.setPosition(m.x2, m.y2); this.local.tx = m.x2; this.local.ty = m.y2;
           }
-          const g = this.add.graphics().setDepth(4400);
-          g.lineStyle(4, 0xc49bff, 0.8);
-          g.lineBetween(m.x, m.y - 8, m.x2, m.y2 - 8);
-          g.lineStyle(1, 0xffffff, 0.9);
-          g.lineBetween(m.x, m.y - 8, m.x2, m.y2 - 8);
-          this.tweens.add({ targets: g, alpha: 0, duration: 240, onComplete: () => g.destroy() });
-          this.burst(m.x, m.y - 8, 0xc49bff, 12, 110);
-          this.burst(m.x2, m.y2 - 8, 0xc49bff, 12, 110);
+          this.vfx?.spell(m);
           sfx.play("dash");
           break;
         }
@@ -1076,8 +1105,17 @@ export class GameScene extends Phaser.Scene {
           if (m.user === localName) {
             this.dash.ack(Number(m.at));
           } else {
-            this.burst(m.x, m.y - 6, 0x9fe8ff, 8, 70);
-            sfx.play("dash");
+            const actor=this.players.get(m.user), t=performance.now();
+            if(actor && !actor.data.dead && Number.isFinite(m.aim) &&
+               (!Number.isFinite(m.at) || !Number.isFinite(actor.lastTumbleAt) || m.at>actor.lastTumbleAt!)){
+              const server=Number.isFinite(m.at);
+              if(server)actor.lastTumbleAt=m.at;
+              const age=server?actor.playback!.presentationTime-m.at:0;
+              if(!Number.isFinite(age)||age<TUMBLE_END){
+                actor.tumble={start:server?m.at:t,dir:dirFromVector(Math.cos(m.aim),Math.sin(m.aim),actor.dir),remote:server,nextGhost:t,dust:false,received:t};
+                sfx.play("dash");
+              }
+            }
           }
           break;
         }
@@ -1148,52 +1186,17 @@ export class GameScene extends Phaser.Scene {
           break;
         }
         case "chain": {
-          const pts: any[] = Array.isArray(m.points) ? m.points : [];
-          const g = this.add.graphics().setDepth(4460);
-          for (let i = 0; i + 1 < pts.length; i++) {
-            const a = pts[i], b = pts[i + 1];
-            g.lineStyle(5, 0x4fb6ff, 0.35);
-            g.lineBetween(a.x, a.y - 10, b.x, b.y - 10);
-            g.lineStyle(2, 0xd8f6ff, 0.95);
-            g.lineBetween(a.x, a.y - 10, b.x, b.y - 10);
-          }
-          this.tweens.add({ targets: g, alpha: 0, duration: 240, onComplete: () => g.destroy() });
-          for (const pt of pts.slice(1)) this.burst(pt.x, pt.y - 10, 0x9fe8ff, 8, 70);
+          this.vfx?.spell(m);
           sfx.play("nova");
           break;
         }
         case "novaSpell": {
-          const g = this.add.graphics({ x: m.x, y: m.y - 10 }).setDepth(4450);
-          g.lineStyle(4, 0x9fe8ff, 0.9);
-          g.strokeCircle(0, 0, 16);
-          g.fillStyle(0x7fd8ff, 0.16);
-          g.fillCircle(0, 0, 16);
-          const targetScale = Math.max(1.5, (m.radius || 120) / 16);
-          this.tweens.add({ targets: g, scale: targetScale, alpha: 0, duration: 360, ease: "Cubic.easeOut", onComplete: () => g.destroy() });
-          this.burst(m.x, m.y - 8, 0xaee9ff, 16, 120);
+          this.vfx?.spell(m);
           sfx.play("nova");
           break;
         }
         case "meteor": {
-          const radius = Number(m.radius) || 110;
-          const g = this.add.graphics({ x: m.x, y: m.y }).setDepth(4460);
-          g.fillStyle(0xffb347, 0.2);
-          g.fillCircle(0, 0, radius * 0.7);
-          g.lineStyle(5, 0xffe08a, 0.95);
-          g.strokeCircle(0, 0, radius * 0.42);
-          g.lineStyle(2, 0xffffff, 0.85);
-          g.strokeCircle(0, 0, radius * 0.25);
-          this.tweens.add({ targets: g, scale: 2.2, alpha: 0, duration: 420, ease: "Cubic.easeOut", onComplete: () => g.destroy() });
-          // 坠星轨迹
-          const trail = this.add.graphics().setDepth(4455);
-          trail.lineStyle(5, 0xffd166, 0.8);
-          trail.lineBetween(m.x + 70, m.y - 130, m.x + 8, m.y - 12);
-          trail.lineStyle(2, 0xfff7dc, 0.95);
-          trail.lineBetween(m.x + 70, m.y - 130, m.x + 8, m.y - 12);
-          this.tweens.add({ targets: trail, alpha: 0, duration: 240, onComplete: () => trail.destroy() });
-          this.burst(m.x, m.y, 0xffb347, 34, Math.max(220, radius * 2.4));
-          this.burst(m.x, m.y, 0xfff3c8, 18, 160);
-          this.burst(m.x, m.y, 0xc49bff, 16, 200);
+          this.vfx?.spell(m);
           const d = Math.hypot((this.local?.sprite.x ?? -9999) - m.x, (this.local?.sprite.y ?? -9999) - m.y);
           if (d < 360) this.screenShake(240, 0.01);
           sfx.play("fireball");
@@ -1241,6 +1244,7 @@ export class GameScene extends Phaser.Scene {
 
     // 发送输入
     const keys = this.readKeys();
+    if(local && bridge.enabled && (mask(keys)||this.actionQueue.has("Space"))) this.motionLease.input(performance.now());
     if (local) {
       if (bridge.enabled) {
         this.sendInput(keys, aim);
@@ -1250,7 +1254,7 @@ export class GameScene extends Phaser.Scene {
           if (this.actionQueue.has("KeyQ")) this.requestAction("cast", aim);
           if (this.actionQueue.has("Space")) {
             const perf = performance.now();
-            if (!this.dash.isActive && perf >= this.nextDashAt) this.startLocalDash(local, keys, aim, perf);
+            if (this.motionLease.canAdvance(perf) && !this.dash.isActive && perf >= this.nextDashAt) this.startLocalDash(local, keys, aim, perf);
           }
           if (this.actionQueue.has("KeyE")) bridge.send({ t: "interact" });
         }
@@ -1272,19 +1276,24 @@ export class GameScene extends Phaser.Scene {
       const isLocal = v === this.local;
       const perf = performance.now();
       let dashing = false;
-      if (isLocal && this.dash.isActive) {
+      // A long unconfirmed outage must not keep synthesizing travel indefinitely.
+      // Freeze only the local presentation; cadence continues sending real inputs.
+      const held = isLocal && !this.motionLease.canAdvance(perf);
+      if (held && this.dash.isActive) this.cancelDash();
+      const recovering = isLocal && !v.data.dead && this.motionLease.correct(v.sprite,v.tx,v.ty,bridge.walkSpeed,dt,this.stand);
+      if (isLocal && !held && !recovering && this.dash.isActive) {
         this.dash.step(v.sprite, mask(keys), bridge.walkSpeed, perf, this.stand);
         if (this.dash.readyToHandoff(perf)) {
           const snap = bridge.snapshot;
           const ps = (snap?.players || []).find((p: any) => p.name === bridge.localName);
-          this.cancelDash();
+          this.cancelDash(true); // normal ownership handoff; pose may finish rising
           this.suspendWalk(perf, 0);
           if (ps && Number.isFinite(snap?.now)) this.replay.sample(ps.q, ps.mt, snap.now, perf);
         } else dashing = true;
       }
       const f = 1 - Math.exp(-dt * (isLocal ? 20 : 12));
-      let preview = false;
-      if (isLocal && !dashing && bridge.enabled && !v.data.dead) {
+      let preview = held || recovering;
+      if (isLocal && !preview && !dashing && bridge.enabled && !v.data.dead) {
         const frameAt = performance.now();
         const replayed = this.replay.step(v.sprite, v.tx, v.ty, bridge.walkSpeed, dt, frameAt, this.stand);
         // Keyboard, on-screen D-pad and joystick share the same predicted
@@ -1312,6 +1321,7 @@ export class GameScene extends Phaser.Scene {
         const walking = bridge.enabled && !v.data.dead ? mask(keys) : 0;
         const intentX = Number(!!(walking & 8)) - Number(!!(walking & 4));
         const intentY = Number(!!(walking & 2)) - Number(!!(walking & 1));
+        if (held) v.moving=false;
         if (intentX || intentY) v.dir = dirFromVector(intentX,intentY,v.dir);
         else v.moving = false;
       } else if (v.moving) v.dir = dirFromVector(mdx, mdy, v.dir);
@@ -1340,7 +1350,23 @@ export class GameScene extends Phaser.Scene {
           }
           key = rangerFrame(this, direction, pose, v.data.w);
         }
-        if (this.textures.exists(key) && v.sprite.texture.key !== key) v.sprite.setTexture(key);
+        let celName:string|undefined;
+        const roll=v.tumble;
+        if(roll){
+          const chrono=roll.remote ? (v.playback?.presentationTime ?? -Infinity) : perf;
+          const age=chrono-roll.start;
+          if(age>=TUMBLE_END || perf-roll.received>800 || (age>=DASH_MS && (now<v.actionUntil || now<v.hurtUntil))) v.tumble=undefined;
+          else if(age>=0){
+            const cel=tumbleCel(age), source=isLocal&&this.rangerOn?rangerFrame(this,roll.dir,"idle"):v.base+"_"+roll.dir+"_idle";
+            key=tumbleAtlas(this,source,roll.dir);if(key!==source)celName=String(cel);
+            if(cel>=7&&!roll.dust){roll.dust=true;this.landingDust(v,roll.dir);}
+          }
+        }
+        if (this.textures.exists(key) && (v.sprite.texture.key !== key || (celName!==undefined && v.sprite.frame.name!==celName))) v.sprite.setTexture(key,celName);
+        if(roll && roll===v.tumble && shakeFactor()>=.5 && v.sprite.texture.key.startsWith("tumble_") &&
+           perf>=roll.nextGhost && (roll.remote?(v.playback?.presentationTime??-Infinity):perf)-roll.start<160){
+          roll.nextGhost=perf+58;this.dashGhost(v,82,.24,false);
+        }
       }
       const top = v.sprite.y - v.sprite.height * 0.82;
       v.label.setPosition(v.sprite.x, top - 8);
@@ -1349,19 +1375,12 @@ export class GameScene extends Phaser.Scene {
         v.ring.setDepth(v.sprite.depth + 1);
         v.ring.setVisible(!v.data.dead);
       }
-      if (isLocal) {
-        const rolling = this.dash.rolling(perf);
-        v.sprite.setScale(rolling ? 1.16 : 1, rolling ? 0.84 : 1);
-        if (rolling && perf >= this.nextGhostAt) {
-          this.nextGhostAt = perf + 42;
-          this.dashGhost(v);
-        }
-      } else if (v.playback && v.lagTag) {
+      if (!isLocal && v.playback && v.lagTag) {
         const st = v.playback.state;
         const lagging = st.lagging && !v.data.dead;
         v.lagTag.setVisible(lagging);
         if (lagging) v.lagTag.setText(`延迟 ${st.lagMs}ms`).setPosition(v.sprite.x, top - 24);
-        if (st.extrapolating && !v.data.dead && perf >= (v.nextGhostAt ?? 0)) {
+        if (st.extrapolating && !v.data.dead && !v.tumble && perf >= (v.nextGhostAt ?? 0)) {
           v.nextGhostAt = perf + 70;
           this.dashGhost(v, 210, 0.22, false);
         }
@@ -1426,7 +1445,7 @@ export class GameScene extends Phaser.Scene {
     // 平滑投射物
     for (const [id,p] of this.projectiles) {
       if (p.retireAt !== undefined && renderAt >= p.retireAt) {
-        p.sprite.destroy(); this.projectiles.delete(id); continue;
+        this.vfx?.forgetTrail(id); p.sprite.destroy(); this.projectiles.delete(id); continue;
       }
       p.sprite.setVisible(!Number.isFinite(renderAt) || renderAt >= p.bornAt);
       const f = 1 - Math.exp(-dt * 30);
@@ -1435,10 +1454,13 @@ export class GameScene extends Phaser.Scene {
         p.sprite.x += (p.tx - p.sprite.x) * f;
         p.sprite.y += (p.ty - p.sprite.y) * f;
       }
+      if (p.sprite.visible) this.vfx?.trail(id,p.kind,p.sprite.x,p.sprite.y,prevX,prevY);
       if (p.kind === "arrow" && Math.hypot(p.sprite.x-prevX, p.sprite.y-prevY) > 0.5) {
         p.sprite.setRotation(Math.atan2(p.sprite.y-prevY, p.sprite.x-prevX));
       }
     }
+
+    this.vfx?.draw();
 
     // Boss 技能预警
     const tg = this.telegraphGfx;

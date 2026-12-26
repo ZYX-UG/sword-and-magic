@@ -42,7 +42,7 @@ export class ServerTimeline {
   // Capped at the server's history rewind limit.
   rewindMs(remoteDelay = this.delay) {
     if (!Number.isFinite(this.offset)) return 0;
-    const presentation = Math.max(this.delay, Number.isFinite(remoteDelay) ? remoteDelay : this.delay);
+    const presentation = Number.isFinite(remoteDelay) ? remoteDelay : this.delay;
     return Math.max(0, Math.min(300, Math.round(this.transit * 2 + presentation)));
   }
   // Server clock at a browser monotonic timestamp, before subtracting transit
@@ -157,6 +157,8 @@ export class RemotePlayback {
     this.minDelay = minDelay; this.maxDelay = maxDelay;
     this.maxExtrapolation = maxExtrapolation; this.settleMs = settleMs;
   }
+  // Read-only remote display clock for cosmetic event poses; never advances playback.
+  get presentationTime() { return this.cursor; }
   get bufferMs() { return this.buffer; }
   reset() {
     this.track.reset();

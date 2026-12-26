@@ -112,7 +112,7 @@ export function createFieldParty(
       button("guideFold").setAttribute("aria-expanded","true"); setParty(null); },
     guide: (n: number, message: string) => {
       const box=node("fieldGuide"); if (box.hidden !== !n) box.hidden=!n;
-      if (n) { const head=`新手 ${n}/3`; if (button("guideFold").textContent !== head) button("guideFold").textContent=head;
+      if (n) { const head=n>0?`新手 ${n}/3`:"下一步"; if (button("guideFold").textContent !== head) button("guideFold").textContent=head;
         if (node("guideLine").textContent !== message) node("guideLine").textContent=message; }
     }
   };

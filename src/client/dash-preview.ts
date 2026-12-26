@@ -99,7 +99,8 @@ export class DashPreview {
     const dx = (bits & 8 ? 1 : 0) - (bits & 4 ? 1 : 0);
     const dy = (bits & 2 ? 1 : 0) - (bits & 1 ? 1 : 0);
     const len = Math.hypot(dx, dy) || 1;
-    const dist = walkSpeed * (now - from) / 1000;
+    // Discard an unsampled suspended-tab gap rather than bursting across the map.
+    const dist = walkSpeed * Math.min(120,now - from) / 1000;
     walkTo(p, p.x + dx / len * dist, p.y + dy / len * dist, stand);
   }
 }

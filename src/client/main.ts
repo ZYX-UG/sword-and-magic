@@ -13,6 +13,8 @@ import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./relic-icons";
 import { showPack, resetPack, rejectPackCommand, acknowledgePackSync } from "./field-pack";
 import { sfx } from "./audio";
+import { createFieldChat, decorateField } from "./field-hud";
+import { getJourneyGuide, getJourneyHeading, drawJourneyTarget, drawJourneyRoute, renderJourneyPanel, type JourneyId } from "./progression-guide";
 import { initComfort, bindComfort } from "./comfort";
 import { createFieldParty } from "./field-party";
 import { combatClock } from "./combat-timeline";
@@ -124,14 +126,18 @@ function appendChat(m: any) {
   box.appendChild(line);
   while (box.children.length > 80) box.removeChild(box.firstChild!);
   box.scrollTop = box.scrollHeight;
+  chatPeek.append(m,username,touchLayout.matches);
 }
 
 type FieldPanel = "menu" | "chat" | null;
 let fieldPanel: FieldPanel = null;
+const chatPeek=createFieldChat();
+let journeyTrack:JourneyId|undefined, journeyDirty=true, journeyCell="", journeyGuide:ReturnType<typeof getJourneyGuide>|undefined;
 let resetThumbs = () => {};
 function setFieldPanel(panel: FieldPanel) {
   fieldPanel = touchLayout.matches ? panel : null;
   $("hud").dataset.panel = fieldPanel || "";
+  chatPeek.open(fieldPanel==="chat");
   if (fieldPanel === "menu") drawMinimap(); else fieldParty.cancelPick();
   $("menuToggle").setAttribute("aria-expanded", String(fieldPanel === "menu"));
   $("chatToggle").setAttribute("aria-expanded", String(fieldPanel === "chat"));
@@ -163,7 +169,9 @@ function send(msg: any) {
 }
 
 function syncFlags(f: any) {
-  flags = { ...defaultFlags(), ...(f || {}) };
+  const next={ ...defaultFlags(), ...(f || {}) };
+  if (Object.keys(next).some(k=>next[k]!==flags[k as keyof WorldFlags])) journeyDirty=true;
+  flags=next;
   bridge.flags = { ...flags };
   if (bridge.scene) bridge.scene.applyFlags(flags);
 }
@@ -229,7 +237,11 @@ function boot() {
 }
 
 function bindUI() {
-  fieldParty.bind(); initComfort();
+  fieldParty.bind(); initComfort(); decorateField();
+  chatPeek.bind(()=>{setFieldPanel("chat");$("chatClose").focus({preventScroll:true});});
+  $("packQuick").onclick=()=>openModal("inventory",$("packQuick"));
+  const journeyOpen=(e:Event)=>openModal("journey",e.currentTarget as HTMLElement);
+  for(const id of ["journeyQuick","guideLine","journeyDesk"]) $(id).onclick=journeyOpen;
   document.querySelectorAll<HTMLElement>("[data-open]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const kind = btn.dataset.open!;
@@ -331,6 +343,7 @@ async function logout() {
 function showAuth(reason: string, retryLogout?: () => void) {
   joining = false;
   username = null;
+  chatPeek.reset();journeyTrack=undefined;journeyDirty=true;journeyCell="";journeyGuide=undefined;
   setFieldPanel(null);
   connected = false;
   closeModal();
@@ -525,7 +538,7 @@ function onMessage(msg: any) {
       bridge.scene?.playFx(msg);
       if (msg.user === username) {
         if (msg.kind === "cast" && msg.spell === "fireball" && opened.includes("forest1") && !firstFireball) {
-          firstFireball = true; updateHud();
+          firstFireball = true; journeyDirty=true; updateHud();
         }
         if (msg.kind === "dash") dashReadyAt = Date.now() + 1000;
         if (msg.kind === "cast" || msg.kind === "heal" || msg.kind === "blink" || msg.kind === "chain" || msg.kind === "novaSpell" || msg.kind === "meteor") {
@@ -545,6 +558,7 @@ function onMessage(msg: any) {
 }
 
 function applySync(msg: any) {
+  journeyDirty=true;
   inventory = Array.isArray(msg.inventory) ? msg.inventory : [];
   equipped = msg.equipped && typeof msg.equipped === "object" ? msg.equipped : {};
   gold = Number(msg.gold) || 0;
@@ -635,27 +649,16 @@ function updateHud() {
     bossBar.classList.add("hidden");
   }
 
-  let hint: string, step = 0, brief = "";
-  if (!firstFireball && !opened.includes("forest1")) {
-    step=1; brief="去村南森林西侧，靠近宝箱点「交互」。"; hint="目标：往南进入迷雾森林，找到西侧宝箱按 E 打开，拿到火球术。";
-  } else if (!firstFireball && spInst?.itemId !== "fireball" && inventory.some(i => i.itemId === "fireball")) {
-    step=2; brief="菜单 → 背包，给法术槽装备「火球术」。"; hint="练习 2/3：打开背包，在火球术条目点「装备」。";
-  } else if (!firstFireball && spInst?.itemId === "fireball") {
-    step=3; brief="轻点空地瞄准，点「施法」试一次火球。"; hint="练习 3/3：瞄准空地，施放一次火球（Q / 右键）。";
+  const cell=me?Math.floor(me.x/TILE)+","+Math.floor(me.y/TILE):"";
+  if(journeyDirty||cell!==journeyCell||!journeyGuide){
+    journeyCell=cell;journeyDirty=false;
+    journeyGuide=getJourneyGuide({flags,opened,bossClears,waygates,firstFireball,inventory,equipped,player:me},journeyTrack);
+    const j=journeyGuide, heading=getJourneyHeading(me,j.target);
+    const step=journeyTrack||firstFireball?0:!opened.includes("forest1")?1:spInst?.itemId==="fireball"?3:inventory.some(i=>i.itemId==="fireball")?2:0;
+    fieldParty.guide(step||-1,j.next);
+    setHudText("questHint",j.title+"："+j.detail+(heading?" · "+heading:""));
+    if(currentModal==="journey") renderJourney();
   }
-  else if (!flags.vines) hint = "目标：到东边遗迹入口，用法术烧开藤蔓（Q / 右键）。";
-  else if (!bossClears.includes("boss")) hint = "目标：穿过遗迹，在深处击败“遗迹守卫·摩洛克”。";
-  else if (!flags.mireGate) hint = "目标：沿村南林道进入腐沼湿地，找到腐沼图腾按 E 转动，退去南部荆棘。";
-  else if (!bossClears.includes("mireboss")) hint = "目标：进入腐沼南部的荆棘门，击败“腐沼领主·格鲁姆”。";
-  else if (!(flags.seal1 && flags.seal2 && flags.seal3)) hint = "目标：从古树秘境东侧进入龙眠洞窟，按 E 点亮三座符文石柱。";
-  else if (!bossClears.includes("caveboss")) hint = "目标：穿过符文门，在龙眠洞窟深处击败“地脉守卫·泰坦”。";
-  else if (!flags.starGate) hint = "目标：穿过龙眠洞窟北侧新开启的星门。";
-  else if (!(flags.starA && flags.starB && flags.starC)) hint = "目标：沿星桥进入观星台，按 E 点亮三枚星盘机关。";
-  else if (!bossClears.includes("starlord")) hint = "目标：穿过星盘结界，在天宫核心击败“星陨守望·阿斯特拉”。";
-  else hint = "主线通关！你已成为星陨守望者。可继续挑战竞技场、拍卖行与隐藏宝箱。";
-  fieldParty.guide(step, brief);
-  if (touchLayout.matches) hint = hint.replace("按 E", "点「交互」").replace("（Q / 右键）", "（点「施法」）");
-  if ($("questHint").textContent !== hint) $("questHint").textContent = hint;
   // Snapshots arrive at 20 Hz while moving; a 10 Hz minimap is visually identical and much cheaper on phones.
   const miniNow = performance.now();
   if (miniNow - lastMinimapAt >= 100) { lastMinimapAt = miniNow; drawMinimap(); }
@@ -672,7 +675,7 @@ let mapGround: HTMLCanvasElement | undefined;
 let mapGroundKey = "";
 let lastMinimapAt = 0;
 function drawMinimap() {
-  if (touchLayout.matches && fieldPanel !== "menu") return;
+  if (touchLayout.matches && fieldPanel !== "menu" && currentModal!=="journey") return;
   const cv = document.getElementById("minimapCanvas") as HTMLCanvasElement | null;
   if (!cv) return;
   const ctx = cv.getContext("2d");
@@ -732,6 +735,13 @@ function drawMinimap() {
     } else dot(p.x, p.y, "#7fe7ff", 3, "#000");
   }
   fieldParty.draw(ctx, s);
+  if(currentModal==="journey"){
+    const atlas=document.getElementById("journeyMap") as HTMLCanvasElement|null;const a=atlas?.getContext("2d");
+    if(a && atlas){
+      a.imageSmoothingEnabled=false;a.drawImage(cv,0,0);
+      if(journeyGuide){const me=localPlayer();drawJourneyRoute(a,s,me,journeyGuide.target,flags);drawJourneyTarget(a,s,journeyGuide.target);}
+    }
+  }
 }
 
 function renderGearMini() {
@@ -769,6 +779,7 @@ function updateChatClock() {
 }
 
 function renderParty() {
+  chatPeek.party(party?.id || "");
   fieldParty.setParty(party);
   const box = $("partyHud");
   box.innerHTML = "";
@@ -812,22 +823,23 @@ function clearInvites() {
 }
 
 // ---------- modal ----------
-function openModal(kind: string) {
+function openModal(kind: string, opener?:HTMLElement) {
   if (kind === "trade" && isDead()) return;
-  if (!currentModal) modalOpener = fieldPanel ? $("menuToggle") : document.activeElement as HTMLElement;
-  currentModal = kind;
+  if (!currentModal) modalOpener = opener ?? (fieldPanel ? $("menuToggle") : document.activeElement as HTMLElement);
+  currentModal = kind; $("hud").dataset.modal=kind;
   if (fieldPanel) setFieldPanel(null);
   const modal = $("modal");
   modal.classList.remove("hidden");
   modal.dataset.kind = kind;
   $("modalClose").focus({ preventScroll: true });
-  const titles: Record<string, string> = { inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明", ending: "通关纪念" };
+  const titles: Record<string, string> = { journey:"边境探索", inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明", ending: "通关纪念" };
   $("modalTitle").textContent = titles[kind] || "";
   refreshEnabled();
   if (kind === "inventory") {
     resetPack();
     renderInventory();
   }
+  else if(kind==="journey"){buildJourney();}
   else if (kind === "social") { renderSocial(); send({ t: "social", action: "list" }); }
   else if (kind === "trade") renderTrade();
   else if (kind === "market") { renderMarket(); send({ t: "market", action: "list" }); }
@@ -838,7 +850,7 @@ function openModal(kind: string) {
 }
 
 function closeModal() {
-  currentModal = null;
+  currentModal = null; delete $("hud").dataset.modal;
   resetPack();
   $("modal").classList.add("hidden");
   $("modalBody").innerHTML = "";
@@ -846,6 +858,23 @@ function closeModal() {
   modalOpener = null; refreshEnabled();
 }
 
+function buildJourney(){
+  const body=$("modalBody"), shell=el("section","journey-shell");
+  const fig=el("figure","journey-chart"), title=el("figcaption","journey-chart-title","边境全图");
+  const cv=el("canvas");cv.id="journeyMap";cv.width=MAP_W*3;cv.height=MAP_H*3;cv.setAttribute("aria-label","人物当前位置和探索目标地图");
+  const key=el("span","journey-key","金点 · 自己　◎ · 目标");
+  const zoom=el("button","journey-zoom");zoom.type="button";zoom.setAttribute("aria-label","放大探索地图");zoom.setAttribute("aria-pressed","false");zoom.append(cv);
+  const zoomLabel=el("span","journey-zoom-label","点图放大");title.append(zoomLabel);
+  const dir=el("span","journey-direction");dir.id="journeyHeading";
+  zoom.onclick=()=>{const on=fig.classList.toggle("zoomed");zoomLabel.textContent=on?"点图缩小":"点图放大";zoom.setAttribute("aria-pressed",String(on));zoom.setAttribute("aria-label",on?"缩小探索地图":"放大探索地图");};
+  fig.append(title,zoom,key,dir);const content=el("div");content.id="journeyContent";
+  shell.append(fig,content);body.replaceChildren(shell);journeyDirty=true;updateHud();drawMinimap();
+}
+function renderJourney(){
+  const host=document.getElementById("journeyContent");if(!host||!journeyGuide)return;
+  setHudText("journeyHeading",getJourneyHeading(localPlayer(),journeyGuide.target)||"此步无需地图路标");
+  renderJourneyPanel(host,journeyGuide,id=>{journeyTrack=id;journeyDirty=true;updateHud();drawMinimap();},journeyTrack);
+}
 function renderTravel() {
   if (currentModal !== "travel") return;
   const body = $("modalBody");
@@ -1216,7 +1245,7 @@ function renderHelp() {
       <li>穿过遗迹通道，在竞技场南侧的遗迹大厅击败 <b>遗迹守卫·摩洛克</b>，获得 <b>炎心法杖、骑士板甲、狂战之戒</b>。</li>
       <li><b>腐沼湿地</b>：沿村南林道直行到湿地入口，按 E 转动 <b>腐沼图腾</b> 退去南部荆棘；南半部有 <b>腐沼宝箱</b> 与首领 <b>腐沼领主·格鲁姆</b>（首杀奖励寒霜法杖、秘法长袍、霜爆）。</li>
       <li><b>龙眠洞窟</b>：从古树秘境东侧的石路进入，点亮三座 <b>符文石柱</b> 开启符文门；南半部有龙眠宝箱与首领 <b>地脉守卫·泰坦</b>（首杀奖励连锁闪电、龙鳞甲、饮血者）。</li>
-      <li><b>星陨天宫</b>：击败地脉守卫后，龙眠洞窟北侧的 <b>星门</b> 解封。穿过星桥抵达观星台，按 E 点亮三枚 <b>星盘机关</b> 打开核心结界，在天宫核心挑战最终首领 <b>星陨守望·阿斯特拉</b>（陨星落点、星柱冲击与星辉弹幕）。首杀奖励星陨之刃、星织法袍、星界之眼、陨星术，并解锁称号 <b>星陨守望者</b>；观星台深处还藏有星陨宝箱。</li>
+      <li><b>星陨天宫</b>：击败地脉守卫后，龙眠洞窟南墙中央的 <b>星门</b> 解封。穿过星桥抵达观星台，按 E 点亮三枚 <b>星盘机关</b> 打开核心结界，在天宫核心挑战最终首领 <b>星陨守望·阿斯特拉</b>（陨星落点、星柱冲击与星辉弹幕）。首杀奖励星陨之刃、星织法袍、星界之眼、陨星术，并解锁称号 <b>星陨守望者</b>；观星台深处还藏有星陨宝箱。</li>
       <li>各首领都有 <b>首杀奖励</b>，重复击杀也有金币与随机精良装备；每个新区域入口附近都有可点亮的 <b>神龛</b>与传送。</li>
       <li>装备可随时在背包切换，4 个槽位：武器、护甲、饰品、法术。</li>
     </ul>
