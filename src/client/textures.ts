@@ -1,5 +1,7 @@
 import Phaser from "phaser";
 import { ITEMS } from "../shared/items";
+import { canopy, pavilion, chestArt, eaveHouse, festival } from "./jade-world";
+import { drawCreature } from "./creature-art";
 
 type Ctx = CanvasRenderingContext2D;
 
@@ -981,6 +983,13 @@ function orbTex(ctx: Ctx) {
 }
 
 export function createSpriteTextures(scene: Phaser.Scene) {
+  make(scene,"mended_flags",130,36,festival);
+  make(scene,"house_jade",56,64,c=>eaveHouse(c,0));
+  make(scene,"house_clay",56,64,c=>eaveHouse(c,1));
+  for(let i=0;i<4;i++) make(scene,`canopy_${i}`,46,60,c=>canopy(c,i));
+  ["village","mire","cave","sky"].forEach((k,i)=>make(scene,`pavilion_${k}`,70,80,c=>pavilion(c,i)));
+  for(const id of ["forest1","grove","ruins","mire","cave","sky","skyhidden"]) for(const open of [false,true])
+    make(scene,`cache_${id}${open?"_open":""}`,32,28,c=>chestArt(c,id,open));
   make(scene, "tree", 36, 56, treeTex);
   make(scene, "vine", 32, 32, vineTex);
   make(scene, "boulder", 36, 36, boulderTex);
@@ -1000,22 +1009,22 @@ export function createSpriteTextures(scene: Phaser.Scene) {
   ["ninja_blue", "samurai_blue", "samurai_green"].forEach((sheet, i) => {
     for (let v = 0; v < 8; v++) if (v % 3 === i) createNinjaFrames(scene, `player_${v}`, sheet, v);
   });
-  make(scene, "slime", 28, 24, slimeTex);
-  make(scene, "wolf", 34, 28, wolfTex);
-  make(scene, "skeleton", 28, 36, skeletonTex);
-  make(scene, "archer", 28, 36, archerTex);
-  make(scene, "troll", 40, 48, trollTex);
-  make(scene, "boss", 60, 68, bossTex);
-  make(scene, "miretoad", 34, 26, miretoadTex);
-  make(scene, "wisp", 24, 24, wispTex);
-  make(scene, "mireboss", 56, 60, mirebossTex);
-  make(scene, "bat", 28, 22, batTex);
-  make(scene, "golem", 36, 40, golemTex);
-  make(scene, "caveboss", 60, 66, cavebossTex);
-  make(scene, "comet", 40, 34, cometTex);
-  make(scene, "stararcher", 34, 40, stararcherTex);
-  make(scene, "voidpriest", 34, 40, voidpriestTex);
-  make(scene, "starlord", 72, 84, starlordTex);
+  make(scene, "slime", 28, 24, c => { if (!drawCreature(c,"slime",28,24)) slimeTex(c); });
+  make(scene, "wolf", 34, 28, c => { if (!drawCreature(c,"wolf",34,28)) wolfTex(c); });
+  make(scene, "skeleton", 28, 36, c => { if (!drawCreature(c,"skeleton",28,36)) skeletonTex(c); });
+  make(scene, "archer", 28, 36, c => { if (!drawCreature(c,"archer",28,36)) archerTex(c); });
+  make(scene, "troll", 40, 48, c => { if (!drawCreature(c,"troll",40,48)) trollTex(c); });
+  make(scene, "boss", 60, 68, c => { if (!drawCreature(c,"boss",60,68)) bossTex(c); });
+  make(scene, "miretoad", 34, 26, c => { if (!drawCreature(c,"miretoad",34,26)) miretoadTex(c); });
+  make(scene, "wisp", 24, 24, c => { if (!drawCreature(c,"wisp",24,24)) wispTex(c); });
+  make(scene, "mireboss", 56, 60, c => { if (!drawCreature(c,"mireboss",56,60)) mirebossTex(c); });
+  make(scene, "bat", 28, 22, c => { if (!drawCreature(c,"bat",28,22)) batTex(c); });
+  make(scene, "golem", 36, 40, c => { if (!drawCreature(c,"golem",36,40)) golemTex(c); });
+  make(scene, "caveboss", 60, 66, c => { if (!drawCreature(c,"caveboss",60,66)) cavebossTex(c); });
+  make(scene, "comet", 40, 34, c => { if (!drawCreature(c,"comet",40,34)) cometTex(c); });
+  make(scene, "stararcher", 34, 40, c => { if (!drawCreature(c,"stararcher",34,40)) stararcherTex(c); });
+  make(scene, "voidpriest", 34, 40, c => { if (!drawCreature(c,"voidpriest",34,40)) voidpriestTex(c); });
+  make(scene, "starlord", 72, 84, c => { if (!drawCreature(c,"starlord",72,84)) starlordTex(c); });
   make(scene, "bolt", 12, 12, boltTex);
   make(scene, "fireball", 18, 18, fireballTex);
   make(scene, "orb", 16, 16, orbTex);
