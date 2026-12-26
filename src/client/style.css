@@ -729,3 +729,64 @@ body { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui,
 #topRight .pixel-sigil{width:15px;height:15px}
 
 .journey-zoom-label{display:block;margin-top:3px;font:10px/1.4 system-ui;letter-spacing:.08em;color:#b7cbb6}
+
+/* An item opens in the viewport, never at the tail of a long inventory. */
+.field-pack.fp-library .fp-columns{display:block}
+.fp-library .fp-grid{grid-template-columns:repeat(auto-fill,minmax(49px,1fr))}
+dialog.fp-inspector{box-sizing:border-box;position:fixed;inset:0;margin:auto;max-width:calc(100vw - 24px);width:440px;max-height:min(650px,calc(100dvh - 24px));padding:0;color:#dbe6d6;background:#142722;border:1px solid #839579;border-radius:12px;box-shadow:0 14px 55px #020807a8;overflow:hidden;color-scheme:dark}
+dialog.fp-inspector[open]{display:flex;flex-direction:column}
+dialog.fp-inspector::backdrop{background:rgba(3,10,9,.65)}
+.fp-inspect-head{padding:13px 14px 11px;background:linear-gradient(100deg,#284132,#172c25);border-bottom:1px solid #495f4c;flex:none}
+.fp-inspect-close{margin-left:auto;align-self:flex-start;width:44px;height:44px;border:1px solid #4b6555;border-radius:6px;background:#1b3029;color:#d1dacc;font-size:22px;cursor:pointer;flex:none}
+.fp-inspect-close:hover{background:#294337}
+dialog.fp-inspector .fp-sheet.bag-detail{padding:12px 15px;min-height:0;overflow-y:auto;overscroll-behavior:contain;background:#162a23;border:none;border-radius:0;box-shadow:none;scrollbar-width:thin}
+.fp-inspect-body .fp-metrics h4{border:none;padding:0;margin:0 0 6px;color:#b0c4b4;font-weight:600;font-size:12px}
+.fp-metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:0}
+.fp-metric{background:#1d3429;border:1px solid #374c3c;border-radius:4px;padding:7px 9px;min-width:0}
+.fp-metric dt{font-size:12px;color:#b0c3b4;line-height:1.25}
+.fp-metric dd{font-size:17px;line-height:1.25;font-weight:650;font-variant-numeric:tabular-nums;color:#f2e1b8;margin:2px 0 0}
+.fp-inspect-foot{border-top:1px solid #445747;flex:none;padding:8px 14px;background:#14251f}
+.fp-inspect-foot .fp-actions,.fp-inspect-foot .fp-confirm{margin:0;border:0;padding:0}
+.fp-inspect-foot .fp-confirm p{margin:0}
+@media(max-width:620px){dialog.fp-inspector{inset:auto 0 0;margin:0 auto;width:min(480px,100%);max-width:100%;max-height:calc(100dvh - max(16px,env(safe-area-inset-top)));border-radius:14px 14px 0 0}
+.fp-inspect-foot{padding-bottom:max(9px,env(safe-area-inset-bottom))}.fp-library .fp-grid{grid-template-columns:repeat(auto-fill,minmax(44px,1fr))}}
+@media(max-height:480px){dialog.fp-inspector{width:min(550px,calc(100vw - 18px));max-height:calc(100dvh - 12px)}
+.fp-inspect-head,.fp-inspect-foot{padding:5px 12px}.fp-inspect-head .fp-emblem{width:44px;height:44px}.fp-inspect-head .fp-emblem img{width:32px;height:32px}.fp-metric-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.fp-metric{padding:5px 7px}}
+
+/* The kit is an index, not an item sheet: names first, one reading direction. */
+#modal[data-kind=inventory] .modal-card{width:min(730px,100%);background:#12231f}
+#modal[data-kind=inventory] .modal-head{padding:5px 0 8px;background:#12231f;border-color:#3e5347;gap:8px}
+#modal[data-kind=inventory] #modalTitle{font:650 24px/1.25 "Songti SC","STSong","Noto Serif CJK SC",serif;letter-spacing:.07em;color:#f0e0bc}
+.fp-library{padding:0 1px}
+.fp-rack-caption,.fp-rack-label,.fp-wallet,.fp-gear-top{display:flex;align-items:center}
+.fp-rack-caption{justify-content:space-between;gap:12px;margin:10px 0 5px}
+.fp-rack-label{gap:8px;color:#c8d7ca;font-size:12px;font-weight:650}
+.fp-rack-label small{color:#9bae9d;font:11px/1.3 ui-monospace,monospace}
+.fp-wallet{gap:6px;color:#c5bc98;font-size:11px}
+.fp-wallet b{color:#efd494;font:600 14px/1.3 ui-monospace,monospace}
+.fp-library .fp-gear{padding:0 0 13px;gap:4px;border-bottom:1px solid #354b3d}
+.fp-library .fp-gear-btn{min-height:54px;display:flex;justify-content:center;align-items:flex-start;flex-direction:column;gap:2px;padding:4px 7px;background:#1c3127;border-color:#384d3d;border-radius:5px}
+.fp-gear-top{gap:5px;line-height:1}
+.fp-gear-top small{color:#adbfad;font:500 11px/1.2 system-ui,sans-serif}
+.fp-library .fp-gear-top img,.fp-library .fp-gear-top .fp-empty{width:20px;height:20px}
+.fp-equipped-name{display:block;max-width:100%;font:600 12px/1.35 system-ui,sans-serif;color:#dce4ce;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fp-library .fp-section{margin:11px 0 5px}
+.fp-library .fp-section small{color:#a9bba9;font-size:11px}
+.fp-library .fp-filters{border:none;border-bottom:1px solid #3b5143;border-radius:0;background:transparent;margin:0}
+.fp-library .fp-tab{display:flex;align-items:center;justify-content:center;gap:4px;color:#b3c5b6;font-size:12px;line-height:1.3}
+.fp-tab small{font:500 10px/1 ui-monospace,monospace;opacity:.85}
+.fp-library .fp-tab[aria-pressed=true]{color:#ffdda2;background:#26392c;border-bottom:2px solid #d5b475}
+#modal .fp-band-label{font:650 12px/1.3 system-ui,sans-serif;letter-spacing:.04em;color:#aec4b0;margin:0 0 6px}
+.fp-band{padding:10px 0 0}
+.fp-library .fp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(81px,1fr));gap:5px}
+.fp-library .fp-grid .fp-item{--grade:#475c50;min-height:62px;max-height:none;aspect-ratio:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;padding:5px 2px 4px;border:1px solid #344a3e;border-left:2px solid var(--grade);border-radius:4px;background:#1c2d25;box-shadow:none;color:#d8e4d6}
+.fp-library .fp-item.q-1{--grade:#82ac7e}.fp-library .fp-item.q-2{--grade:#75acc2}.fp-library .fp-item.q-3{--grade:#ad86bf}
+.fp-library .fp-grid .fp-item.selected{background:#29362a;border-color:#a89c70;border-left-color:var(--grade)}
+.fp-library .fp-grid .fp-item:hover{background:#26392d;border-color:#6d8169}
+.fp-library .fp-item img{width:29px;height:29px}
+.fp-cell-name{display:block;width:100%;overflow:hidden;color:#dce6d9;font:500 12px/1.35 system-ui,sans-serif;white-space:nowrap;text-overflow:ellipsis;text-align:center}
+.fp-worn-check,.fp-library .fp-plus{position:absolute;top:3px;font:650 10px/1 ui-monospace,monospace;background:none}
+.fp-worn-check{left:4px;color:#b6d39d}.fp-library .fp-plus{right:4px;color:#dbc18a}
+@media(max-width:620px){.fp-library .fp-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.fp-library .fp-gear-btn{padding:3px 4px}.fp-library .fp-grid .fp-item{min-height:61px}}
+@media(max-width:350px){#modal[data-kind=inventory] #modalTitle{font-size:21px}.fp-library .fp-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.fp-library .fp-tab{gap:2px}}
+@media(max-height:480px) and (min-width:621px){.fp-rack-caption{margin:5px 0 3px}.fp-library .fp-gear{padding:0 0 6px}.fp-library .fp-gear-btn{min-height:46px;flex-direction:row;align-items:center;justify-content:flex-start;gap:6px}.fp-gear-top small{display:none}.fp-library .fp-section{margin:5px 0 1px}.fp-library .fp-grid .fp-item{min-height:52px}.fp-library .fp-grid{grid-template-columns:repeat(auto-fill,minmax(73px,1fr))}.fp-library .fp-item img{width:24px;height:24px}}
