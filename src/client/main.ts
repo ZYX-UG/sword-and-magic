@@ -11,7 +11,7 @@ import { MAP, MAP_W, MAP_H, TILE, T, inBossArea, SHRINE_POS_LIST, CHEST_POS, SEA
 import type { WorldFlags } from "../shared/map";
 import { GameScene, bridge, ENEMY_NAMES } from "./game";
 import { itemIcon } from "./relic-icons";
-import { showPack, resetPack, rejectPackCommand, acknowledgePackSync } from "./field-pack";
+import { showPack, resetPack, packCardOpen, rejectPackCommand, acknowledgePackSync } from "./field-pack";
 import { sfx } from "./audio";
 import { createFieldChat, decorateField } from "./field-hud";
 import { getJourneyGuide, getJourneyHeading, drawJourneyTarget, drawJourneyRoute, renderJourneyPanel, type JourneyId } from "./progression-guide";
@@ -308,6 +308,7 @@ function bindUI() {
     if ($("auth").classList.contains("hidden") === false) return;
     const active = document.activeElement as HTMLElement | null;
     const typing = !!active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT");
+    if (currentModal==="inventory" && packCardOpen()) return; // Native inspector owns Tab/Escape.
     if (e.key==="Tab" && currentModal) {
       const nodes=Array.from($("modal").querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, [tabindex='0']")).filter(n=>n.getClientRects().length);
       const first=nodes[0],last=nodes[nodes.length-1];if(first && (e.shiftKey?(active===first||!$("modal").contains(active)):(active===last||!$("modal").contains(active)))){e.preventDefault();(e.shiftKey?last:first).focus();}return;
@@ -832,7 +833,7 @@ function openModal(kind: string, opener?:HTMLElement) {
   modal.classList.remove("hidden");
   modal.dataset.kind = kind;
   $("modalClose").focus({ preventScroll: true });
-  const titles: Record<string, string> = { journey:"边境探索", inventory: "背包与装备", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明", ending: "通关纪念" };
+  const titles: Record<string, string> = { journey:"边境探索", inventory: "冒险行囊", social: "社交", trade: "面对面交易", market: "拍卖行", bounty: "赏金悬赏", travel: "神龛传送", help: "操作说明", ending: "通关纪念" };
   $("modalTitle").textContent = titles[kind] || "";
   refreshEnabled();
   if (kind === "inventory") {
