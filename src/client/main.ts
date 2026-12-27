@@ -179,7 +179,8 @@ function syncFlags(f: any) {
 // The small entry owns account state and the visible launch/retry card.
 interface LaunchUI {
   ready(): void;
-  connectionFailed(): void;
+  progress(stage: "socket" | "snapshot" | "scene"): void;
+  connectionFailed(retry: () => void): void;
   signedOut(reason: string, retryLogout?: () => void): void;
 }
 let launchUI: LaunchUI;
@@ -195,7 +196,8 @@ export function startGame(name: string, ui: LaunchUI) {
   enterWorld(name);
 }
 function finishJoin() {
-  if (!joining || !sceneReady || !localPlayer()) return;
+  if (!joining || !connected || !localPlayer()) return;
+  if (!sceneReady) { launchUI.progress("scene"); return; }
   joining = false;
   $("auth").classList.add("hidden");
   $("hud").classList.remove("hidden");
@@ -385,6 +387,7 @@ function connect() {
   sock.onopen = () => {
     if (socket !== sock) return;
     connected = true;
+    if (joining) launchUI.progress("snapshot");
     refreshEnabled();
   };
   sock.onerror = () => { /* onclose 处理重连 */ };
@@ -400,7 +403,16 @@ function connect() {
       showAuth("账号已在其他页面打开；如要接管，请重新登录。");
       return;
     }
-    if (joining) { launchUI.connectionFailed(); return; }
+    if (joining) {
+      // A delayed scene callback must not enter on a previous socket's first frame.
+      bridge.snapshot = snapshot = null;
+      launchUI.connectionFailed(() => {
+        if (!joining || socket !== sock || !username || signingOut) return;
+        launchUI.progress("socket");
+        connect();
+      });
+      return;
+    }
     toast("与服务器断开连接，正在重连…", "warn");
     window.clearTimeout(reconnectTimer);
     reconnectTimer = window.setTimeout(async () => {

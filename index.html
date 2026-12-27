@@ -68,6 +68,22 @@ button, input, select { font-family: inherit; }
 #entryFallback a, .no-script a { color: #ffd166; }
 .entry-failed, html.entry-stalled .entry-loading { display: none; }
 html.entry-stalled .entry-failed { display: inline; }
+#connectionHelp { font-size: 13px; color: #c7d8ca; line-height: 1.55; margin-top: 8px; }
+#connectionHelp summary { width: fit-content; margin: auto; padding: 10px 14px; color: #e8d095; cursor: pointer; }
+#connectionHelp .check { padding: 12px; background: #0c201b; border: 1px solid #405949; border-radius: 6px; }
+#connectionHelp p { margin: 0 0 8px; overflow-wrap: anywhere; }
+#connectionHelp a { display: inline-block; color: #f1d69a; padding: 7px 0; }
+#connectionHelp .btn { min-height: 40px; padding: 7px 10px; }
+#connectionHelp .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+#connectionHelp textarea { width: 100%; min-height: 90px; background: #122920; color: inherit; }
+#connectionHelp textarea::selection { color: #122920; background: #c5e3bd; }
+html.entry-stalled:not([data-entry-ready]) #authFields { display: none; }
+#bootRetry { min-height: 42px; width: 100%; }
+@media (max-width: 360px), (max-height: 500px) {
+  .auth-card { padding: 18px 16px; }
+  .auth-card h1 { font-size: 27px; letter-spacing: 3px; }
+  .auth-card .tagline { margin-bottom: 8px; }
+}
 @media (pointer: coarse) { #authForm input { font-size: 16px; } }
 /* Static etched panorama. Inline vector: zero font, image or game request before login. */
 #auth { background:radial-gradient(ellipse at 50% 26%,#31493c,#152b25 56%,#0b1817 100%); }
@@ -77,6 +93,25 @@ html.entry-stalled .entry-failed { display: inline; }
 .auth-card h1 {color:#f2e4bd;text-shadow:none;} .auth-card h1 span {color:#a4d9b2;}
 .auth-card .tagline {color:#afbdab;letter-spacing:1px;} #authSubmit {color:#292717;background:linear-gradient(100deg,#e5c685,#f4dfad 54%,#d6b472);border-color:#e2c68c;box-shadow:none;}
 .auth-card .tabs {border-color:#425745;} #authForm input {border-color:#456054;background:#0e201c;}
+@media (min-width: 600px) and (max-height: 500px) {
+  .auth-card { width: min(660px, 96vw); display: grid; grid-template-columns: 1fr 1.1fr; gap: 6px 20px; align-content: center; }
+  .auth-card > * { grid-column: 1; min-width: 0; margin: 0; }
+  .auth-card::before { margin: 0; }
+  .auth-card h1 { margin: 0; }
+  .auth-card .tagline { margin: 0; font-size: 11px; letter-spacing: 0; }
+  #authFields { grid-column: 2; grid-row: 1 / span 8; align-self: center; }
+  #authFields[hidden] ~ #connectionHelp, html.entry-stalled:not([data-entry-ready]) #connectionHelp {
+    grid-column: 2; grid-row: 1 / span 8; align-self: center;
+  }
+  .auth-card .tabs { margin-bottom: 8px; }
+  #authForm label { margin-bottom: 6px; }
+  #authError:empty { display: none; }
+  #connectionHelp { margin-top: 0; }
+  #connectionHelp .check { padding: 8px; }
+  #connectionHelp .check p { margin-bottom: 4px; }
+  #connectionHelp .btn { padding: 6px 9px; }
+  #connectionHelp .actions { margin-top: 6px; }
+}
     </style>
     <script>
       // Independent of the entry module (which itself may fail to download).
@@ -196,6 +231,24 @@ html.entry-stalled .entry-failed { display: inline; }
           <noscript><style>#entryFallback, #authFields { display:none }</style><p class="no-script">此游戏需要 JavaScript。请在浏览器中启用，再<a href="">重新加载页面</a>。</p></noscript>
           <p id="bootStatus" role="status" aria-live="polite"></p>
           <button type="button" class="btn" id="bootRetry" hidden>重试</button>
+          <details id="connectionHelp">
+            <summary>连接帮助</summary>
+            <div class="check">
+              <p>当前步骤 · <strong id="bootStage">加载登录组件</strong></p>
+              <p id="healthResult" role="status">可单独检查本入口的服务是否响应。</p>
+              <div class="actions">
+                <button type="button" class="btn" id="checkHealth">检测连接</button>
+                <button type="button" class="btn" id="copyHealth">复制诊断</button>
+              </div>
+              <span id="copyResult" role="status"></span>
+              <textarea id="manualCopy" aria-label="诊断信息" readonly hidden></textarea>
+              <div id="otherGate" hidden>
+                <a id="switchGate" rel="noreferrer"></a>
+                <p>两个入口共用存档。切换后用原账号登录，无需注册。</p>
+              </div>
+            </div>
+          </details>
+          <noscript><style>#connectionHelp { display:none }</style></noscript>
           <p class="foot">忘记密码请联系管理员重置。v<span id="version"></span></p>
         </div>
       </div>
@@ -207,6 +260,76 @@ html.entry-stalled .entry-failed { display: inline; }
         </div>
       </div>
     </div>
+    <!-- Keep help usable even when the entry bundle cannot be downloaded. -->
+    <script>
+      (() => {
+        const el = id => document.getElementById(id);
+        const help = el("connectionHelp"), check = el("checkHealth"), result = el("healthResult");
+        const primary = "sword-and-magic.524889292.workers.dev", backup = "sword-and-magic-play.pages.dev";
+        const host = location.hostname, main = host === primary, alternate = host === backup;
+        if (main || alternate) {
+          el("switchGate").href = "https://" + (main ? backup : primary) + "/";
+          el("switchGate").textContent = main ? "切换到备用入口 →" : "返回主入口 →";
+          el("otherGate").hidden = false;
+        }
+        help.addEventListener("toggle", () => {
+          if (help.open) help.scrollIntoView({ block: "nearest" });
+        });
+        let outcome = "未检测";
+        const manual = el("manualCopy"), feedback = el("copyResult");
+        check.onclick = async () => {
+          if (check.disabled) return;
+          check.disabled = true;
+          feedback.textContent = "";
+          manual.hidden = true;
+          outcome = "检测中…";
+          result.textContent = outcome;
+          const ctl = new AbortController(), start = performance.now();
+          const timer = setTimeout(() => ctl.abort(), 6000);
+          try {
+            const response = await fetch("/api/health", {
+              cache: "no-store", credentials: "omit", redirect: "error", signal: ctl.signal
+            });
+            if (!response.ok) outcome = "服务返回 HTTP " + response.status + "，请稍后重试。";
+            else {
+              const data = await response.json().catch(() => null);
+              if (ctl.signal.aborted) throw Error();
+              if (data && data.ok === true && typeof data.version === "string" && /^\d+\.\d+\.\d+$/.test(data.version)) {
+                const version = el("version").textContent;
+                outcome = "接口正常 · v" + data.version + " · " + Math.round(performance.now() - start) + " ms";
+                if (version && version !== data.version) outcome += "。页面与服务版本不同，请刷新。";
+              } else outcome = "响应格式异常，请检查网络或刷新页面。";
+            }
+          } catch {
+            outcome = ctl.signal.aborted ? "接口 6 秒内未响应，请稍后重试。" : "无法访问接口，请检查网络或切换入口。";
+          } finally {
+            clearTimeout(timer);
+            result.textContent = outcome;
+            check.disabled = false;
+          }
+        };
+        el("copyHealth").onclick = async () => {
+          // Only controlled labels. Never copy a URL, raw response, account or login message.
+          const report = [
+            "剑与魔法 · " + (main ? "主入口" : alternate ? "备用入口" : "本地或预览"),
+            "页面 " + (el("version").textContent || "未启动"),
+            "步骤 " + el("bootStage").textContent,
+            "检测 " + outcome
+          ].join("\n");
+          try {
+            await navigator.clipboard.writeText(report);
+            feedback.textContent = "已复制诊断信息";
+            manual.hidden = true;
+          } catch {
+            feedback.textContent = "请手动复制以下信息";
+            manual.value = report;
+            manual.hidden = false;
+            manual.select();
+            manual.scrollIntoView({ block: "nearest" });
+          }
+        };
+      })();
+    </script>
     <script type="module" src="/src/client/entry.ts"></script>
   </body>
 </html>
