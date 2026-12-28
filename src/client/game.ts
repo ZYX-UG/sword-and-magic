@@ -7,6 +7,10 @@ import {
 } from "../shared/map";
 import { ITEMS } from "../shared/items";
 import { terrain, landInlays, flora } from "./jade-world";
+import fieldArt from "./art/terrain-field.webp?inline";
+import canopyArt from "./art/forest-canopies.webp?inline";
+import fieldInfo from "./art/terrain-field.json";
+import { paintForestField } from "./forest-field";
 import { rangerFrame } from "./ranger-art";
 import { CombatVfx } from "./combat-vfx";
 import { tumbleCel, tumbleAtlas, TUMBLE_END } from "./tumble-art";
@@ -379,6 +383,9 @@ export class GameScene extends Phaser.Scene {
   }
 
   preload() {
+    // Embedded in the post-login game chunk. No external image dependency or extra RTT.
+    this.load.image("field-bake", fieldArt);
+    this.load.image("forest-canopy-source", canopyArt);
     // NinjaAdventure（CC0）角色表
     for (const k of ["ninja_blue", "samurai_blue", "samurai_green"]) this.load.image(k, `assets/ninja/${k}.png`);
   }
@@ -507,11 +514,21 @@ export class GameScene extends Phaser.Scene {
     if (!tex) return;
     const ctx = tex.getContext();
     ctx.imageSmoothingEnabled = false;
+    // Only use a bake made from this exact authoritative map. A changed map or failed
+    // image decode falls back to live tile painting, never to stale terrain.
+    let fingerprint = 2166136261;
+    for (const row of MAP) for (const tile of row) fingerprint = Math.imul(fingerprint ^ tile, 16777619);
+    const plate = this.textures.exists("field-bake")
+      ? this.textures.get("field-bake").getSourceImage() as HTMLImageElement : undefined;
+    const baked = plate && (fingerprint >>> 0) === fieldInfo.fingerprint &&
+      MAP_W === fieldInfo.width && MAP_H === fieldInfo.height &&
+      paintForestField(ctx, plate, fieldInfo, TILE);
+    if (plate) this.textures.remove("field-bake"); // never retain a second ground GPU texture
     for (let ty = 0; ty < MAP_H; ty++) {
       for (let tx = 0; tx < MAP_W; tx++) {
         const t = MAP[ty][tx];
-        terrain(ctx, tx, ty, t);
-        flora(ctx, tx, ty, t);
+        if (!baked || t >= T.Void) terrain(ctx, tx, ty, t); // retain original star reliefs
+        if (!baked || t === T.Flower || t >= T.Void) flora(ctx, tx, ty, t);
         if (t === T.StarFloor || t === T.StarSeal) {
           const r = (tx * 37 + ty * 53) % 11;
           if (r < 4) {

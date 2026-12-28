@@ -986,7 +986,12 @@ export function createSpriteTextures(scene: Phaser.Scene) {
   make(scene,"mended_flags",130,36,festival);
   make(scene,"house_jade",56,64,c=>eaveHouse(c,0));
   make(scene,"house_clay",56,64,c=>eaveHouse(c,1));
-  for(let i=0;i<4;i++) make(scene,`canopy_${i}`,46,60,c=>canopy(c,i));
+  const sheet=scene.textures.exists("forest-canopy-source") ? scene.textures.get("forest-canopy-source").getSourceImage() as HTMLImageElement : null;
+  for(let i=0;i<4;i++) make(scene,`canopy_${i}`,46,60,c=>{
+    if(sheet?.width===184 && sheet.height===60) c.drawImage(sheet,46*i,0,46,60,0,0,46,60);
+    else canopy(c,i);
+  });
+  if(sheet)scene.textures.remove("forest-canopy-source");
   ["village","mire","cave","sky"].forEach((k,i)=>make(scene,`pavilion_${k}`,70,80,c=>pavilion(c,i)));
   for(const id of ["forest1","grove","ruins","mire","cave","sky","skyhidden"]) for(const open of [false,true])
     make(scene,`cache_${id}${open?"_open":""}`,32,28,c=>chestArt(c,id,open));
